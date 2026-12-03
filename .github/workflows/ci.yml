@@ -1,0 +1,57 @@
+name: CI
+
+# shellcheck on the script and the tests, then the whole test suite against real throw-away PostgreSQL servers on two ports.
+# Each job starts two servers (ports 55432 and 55433) from the PostgreSQL versions named in the matrix; nothing leaves the runner.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  shellcheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: shellcheck
+        run: shellcheck pg_perms_inventory.sh tests/run_tests.sh
+
+  tests:
+    runs-on: ubuntu-latest
+    needs: shellcheck
+    strategy:
+      fail-fast: false
+      matrix:
+        # a = server on port 55432, b = server on port 55433
+        include:
+          - { a: 14, b: 14 }
+          - { a: 15, b: 15 }
+          - { a: 16, b: 16 }
+          - { a: 17, b: 17 }
+          - { a: 14, b: 17 }
+          - { a: 17, b: 14 }
+    name: tests (PostgreSQL ${{ matrix.a }} on 55432, ${{ matrix.b }} on 55433)
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install PostgreSQL ${{ matrix.a }} and ${{ matrix.b }} (PGDG)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          pkgs="postgresql-${{ matrix.a }}"
+          if [ "${{ matrix.a }}" != "${{ matrix.b }}" ]; then pkgs="$pkgs postgresql-${{ matrix.b }}"; fi
+          sudo apt-get install -y $pkgs jq
+          # the packages start their own clusters on 5432; the tests use their own servers on other ports
+          sudo systemctl stop postgresql || true
+      - name: Versions
+        run: |
+          jq --version; psql --version; shellcheck --version | head -n2
+          /usr/lib/postgresql/${{ matrix.a }}/bin/postgres --version
+          /usr/lib/postgresql/${{ matrix.b }}/bin/postgres --version
+      - name: Test suite
+        env:
+          PG_BINDIR: /usr/lib/postgresql/${{ matrix.a }}/bin
+          PG_BINDIR_B: /usr/lib/postgresql/${{ matrix.b }}/bin
+        run: tests/run_tests.sh

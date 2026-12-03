@@ -2,7 +2,7 @@
 
 `pg_perms_inventory.sh` is a **read-only** permissions inventory for PostgreSQL and Aurora / RDS PostgreSQL. It lists what each role can do, whether or not the role can log in, and writes an Excel-safe CSV, a self-contained HTML report and a text report. It prints the full path of every file it wrote.
 
-**Version 0.1.0 (first release in progress): server, database, schema, object, default-privilege and foreign-data levels.** Group chains (`app_user → app_rw → app_owner`) are resolved for every level. Several servers in one run, e-mail and CI come in later pull requests.
+**Version 0.1.0.** Six levels (server, database, schema, object, default privileges, foreign data); effective access with group chains (`app_user → app_rw → app_owner`) resolved for every level, including NOINHERIT and the predefined data roles; `--role` and `--object` views; several servers in one run with a combined report; e-mail; CI.
 
 ![HTML report, light theme: database list, summary cards, filters and the privilege table](samples/report-light.png)
 
@@ -11,9 +11,15 @@ Dark theme, and the same page filtered to database `orders`, level `object` (the
 ![HTML report, dark theme](samples/report-dark.png)
 ![HTML report filtered to the object level of one database](samples/report-light-objects.png)
 
-Sample output from the test fixture (fake roles, including some with hostile names on purpose) is in [samples/](samples/): [`pg_perms_127-0-0-1-55432_20261203_121159`](samples/pg_perms_127-0-0-1-55432_20261203_121159.txt) (CSV, [HTML](samples/pg_perms_127-0-0-1-55432_20261203_121159.html) and TXT) and the text report from the second port, [`pg_perms_127-0-0-1-55433_20261203_121159.txt`](samples/pg_perms_127-0-0-1-55433_20261203_121159.txt). The screenshots above are [`report-light.png`](samples/report-light.png), [`report-dark.png`](samples/report-dark.png) and [`report-light-objects.png`](samples/report-light-objects.png). Commands with real output are in [EXAMPLES.md](EXAMPLES.md). What changed is in [CHANGELOG.md](CHANGELOG.md).
+The views: one role (`--role app_user`), who can reach one object (`--object orders.public.orders`), and the combined report of several servers with one that is unreachable:
 
-## What it lists (this release)
+![HTML report of one role](samples/report-role.png)
+![HTML report: who can reach orders.public.orders](samples/report-object-lookup.png)
+![HTML report: three servers, one unreachable](samples/report-multi-server.png)
+
+Sample output from the test fixture (fake roles, including some with hostile names on purpose) is in [samples/](samples/). The newest set (`*_20261203_125758*` full inventory, `*role-app_user*`, `*object-orders-public-orders*`, `*object-orders-public-customers*`, `pg_perms_combined_*`) shows every feature; older files in that folder are earlier runs. Commands with real output are in [EXAMPLES.md](EXAMPLES.md). What changed is in [CHANGELOG.md](CHANGELOG.md).
+
+## What it lists
 
 | Level | Rows |
 |---|---|
@@ -24,6 +30,15 @@ Sample output from the test fixture (fake roles, including some with hostile nam
 | **Default** | Default privileges (`ALTER DEFAULT PRIVILEGES`), one row per creating role, schema (or global), object type and grantee. A default that revokes the built-in PUBLIC privileges (for example `REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC`) is shown as `PUBLIC  NONE`. Group chains are not expanded: a default is a template for future objects. |
 | **Foreign data** (`fdw`) | Foreign data wrappers (owner, `USAGE`), foreign servers (owner, `USAGE`, options), user mappings (remote user; the password and secret-looking options masked), foreign tables with the server and remote schema / table they point to. |
 
+### Effective access
+
+Every privilege is shown for **every way a role can hold it**: directly, `PUBLIC`, or through a group chain such as `app_user → app_rw → app_owner`, one row per path. Two columns say what the path is worth:
+
+* **Effective** (`yes` / `no`): the role holds the privilege without doing anything. Every hop of the chain must inherit. From PostgreSQL 16 inheritance is kept per membership (`GRANT g TO m WITH INHERIT FALSE`; a membership granted to a `NOINHERIT` role is created without it); before 16 it is the member's own `INHERIT` attribute, so a `NOINHERIT` role inherits nothing and a `NOINHERIT` group does not inherit its own groups.
+* **Needs SET ROLE** (`yes` / `no`): not effective, but usable after `SET ROLE group`: every hop of the chain allows SET (always true before PostgreSQL 16; the `SET` option of each membership from 16).
+
+This holds at every level: database, schema, objects, columns, row-level security, foreign data, default privileges (the roles that reach a default's grantee are who will hold the privilege on objects created later), and the **predefined data roles**: members of `pg_read_all_data` hold `SELECT` on every table, view and sequence and `USAGE` on every schema; members of `pg_write_all_data` hold `INSERT, UPDATE, DELETE` on them and `USAGE` on every schema. Those are listed once per checked database and member (`object_type` `predefined_role`, level `database`) with their chain; row-level security still applies to them. `rds_superuser` (and every role in `full_access_roles`) and superusers are listed once per database as `ALL`.
+
 ### Collapsing and owners
 
 * **`collapse_same_schema = yes`**: when a role holds the same privileges (same grantable flag, grantor and access path) on **every** table of a schema, the rows become one: `all tables (N)`, with the table names in the notes (cut after `collapse_names_max` names). It works for each kind separately: tables, views, materialized views, sequences, functions, procedures, types, languages. A role that holds different privileges on different tables is listed table by table.
@@ -33,7 +48,7 @@ Sample output from the test fixture (fake roles, including some with hostile nam
 
 PostgreSQL shows the options of a user mapping (remote user, password) only to the mapped role, to the server owner (for `PUBLIC` mappings) and to superusers. For any other audit login the row says `remote_user=hidden (needs owner or superuser)`. When the options can be read, the remote user is shown and the password is `********`: the `password` option is **always** masked, and so is every option whose name matches `mask_patterns`. The same masking applies to foreign server and wrapper options.
 
-Every privilege is shown for **every way a role can hold it**: directly, `PUBLIC`, or through a group chain such as `app_user → app_rw → app_owner`. A chain that passes through a membership without `INHERIT` is marked **Effective = no**, and **Needs SET ROLE = yes** when the role may `SET ROLE` to that group. Privileges of one role on one object through one path are joined on one row (`CONNECT, TEMP`).
+Privileges of one role on one object through one path are joined on one row (`CONNECT, TEMP`).
 
 ### Databases that cannot be checked
 
@@ -62,7 +77,11 @@ cp pg_perms_inventory.conf my.conf          # optional: the file next to the scr
 | Option | Meaning |
 |---|---|
 | `-s, --server HOST[:PORT]` | Server host (cluster endpoint), `HOST:PORT`, `[IPv6]:PORT`, or a socket folder starting with `/`. |
-| `-d, --db NAME` / `-a, --all-dbs` | One database, or every database except `skip_databases`. Give one of the two. Server-level rows are always included. |
+| `-d, --db NAME` / `-a, --all-dbs` | One database, or every database except `skip_databases`. Give one of the two (not needed when `--object` names the database). Server-level rows are always included. |
+| `--servers-file FILE` | Several servers, instead of `--server` (see *Several servers*). |
+| `--role NAME` / `--with-public` | Only that role's rows, own and inherited, at every level; with `--with-public` the PUBLIC rows too (see *Views*). |
+| `--object SPEC` | Who can reach a schema or an object, and how (see *Views*). |
+| `--email` / `--no-email` | Send, or do not send, the summary by e-mail for this run (see *E-mail*). |
 | `-c, --conf FILE` | Settings file (default: `pg_perms_inventory.conf` next to the script). |
 | `--port N` | Port, instead of `default_port`. `--server HOST:PORT` wins over `default_port`; giving a different `--port` as well is an error. |
 | `-u, --user`, `--sslmode`, `--auth`, `--aws-profile`, `--aws-region`, `-o, --output-dir`, `--formats` | Override the setting of the same name for one run. |
@@ -87,7 +106,36 @@ orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com:5433:*:secaudit_ro:password-
 ./pg_perms_inventory.sh --server billing-prd.cluster-yyyy.us-east-1.rds.amazonaws.com --port 5434 --db billing
 ```
 
-Each server gets its own files, `pg_perms_HOST[-PORT]_YYYYMMDD_HHMMSS.EXT` (the port is added to the name when it is not `default_port`), and the CSV and HTML carry a `port` column. Several servers in one run (`servers_file`) are a later release.
+Each server gets its own files, `pg_perms_HOST[-PORT]_YYYYMMDD_HHMMSS.EXT` (the port is added to the name when it is not `default_port`), and the CSV and HTML carry a `port` column.
+
+### Several servers
+
+List the servers in a file, one `HOST` or `HOST:PORT` per line (IPv6 as `[::1]:5432`); blank lines and `#` comments are allowed. Point to it with the `servers_file` setting or `--servers-file FILE` (a relative path is relative to the folder you run the script from; `--server` on the command line wins over the setting):
+
+```
+# servers.txt
+orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com:5432
+orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com:5433   # second cluster
+billing-prd.cluster-yyyy.us-east-1.rds.amazonaws.com
+```
+
+```bash
+./pg_perms_inventory.sh --servers-file servers.txt --all-dbs
+```
+
+Each server is read on its own (its own connection, `.pgpass` line or IAM token for its port) and gets its own reports, as for a single server. After that one **combined report** is written, `pg_perms_combined_YYYYMMDD_HHMMSS.EXT`: in the CSV the `server` and `port` columns tell the rows apart; the text and HTML reports show the server in front of each database name and add a **Servers** section (read, or not). A server that cannot be read (unreachable, login refused, or the `--db`, `--role` or `--object` you asked for does not exist there) does not stop the run: it is listed as **UNREACHABLE** / **FAILED** with the reason, the others are reported, and the exit code is **6**. The same server twice in the file, a malformed line, or an empty file is a settings problem (exit 2) and nothing is run. `--port` does not apply to lines that carry their own port.
+
+### Views: `--role` and `--object`
+
+Both views use the same inventory, filtered; the file names carry the view (`pg_perms_HOST_role-app_user_*`, `pg_perms_HOST_object-orders-public-orders_*`), the text and HTML reports say `View: ...` under the scope, and the CSV is the same as always (no banner line). They also work with `--servers-file` and together.
+
+* **`--role NAME`**: only the rows of that role, at every level: its attributes and memberships, its own grants, and everything it holds through group chains (with `effective` and `needs_set_role`). The PUBLIC rows are left out because their grantee is not the role; `--with-public` adds them. An unknown role, or one hidden by `role_include` / `role_exclude`, is an error.
+* **`--object SPEC`**: the reverse lookup. `SPEC` is `DB.SCHEMA.OBJECT`, `SCHEMA.OBJECT` (needs `--db` or `--all-dbs`) or `SCHEMA`; put double quotes around a part that holds a dot (`'"my.schema".orders'`); names are never patterns (`*` is a name). An object is a table, view, materialized view, sequence, function or procedure (found by name, without the argument list), type or foreign table. The report lists every role that can reach it and how: direct grants, group chains, `PUBLIC`, the owner once and the roles that reach the owner through memberships, superusers and `rds_superuser` / `full_access_roles` members (database-level rows), predefined roles, column-level grants, and row-level security policies with their expressions. For the **way in** it also holds the database `CONNECT` rows and the schema rows (`USAGE`, owner, ...). `SCHEMA` alone gives the way in and the schema rows, without the objects. With `--all-dbs` every checked database that has the object is listed. It does not say that the role can really use the object: read the access path, `effective`, and the schema `USAGE` row.
+* **Errors**: an unknown role, database, schema or object, a malformed `SPEC`, or a database that cannot be checked, prints a clear message, writes nothing and exits **1**. When the settings file hides the schema (`schema_include` / `schema_exclude`) the message says so.
+
+### E-mail
+
+Set `email = yes` (or give `--email`; `--no-email` turns it off for one run) and fill `alert_emails` (recipients, comma-separated), optionally `alert_from` and `mail_command`. After the reports are written the script sends one message: rows by level, how many need SET ROLE, which databases were not checked, which servers were not read, and the full paths of the reports; for a several-server run, the combined report. It uses the mail program on the box: `mail_command` (one command or path, no arguments), or the first of `sendmail`, `/usr/sbin/sendmail`, `/usr/lib/sendmail`, `mail`, `mailx`. With `sendmail` (a command whose name starts with `sendmail`) the message is a complete MIME mail with the reports attached; any other command is run as `COMMAND -s SUBJECT [-r FROM] RECIPIENTS` and gets the text only. The reports hold no password or secret value (masking), so the mail does not either. If sending fails (no mail program, or it exits with an error) the reports stay, a warning says why, and the exit code is **7**.
 
 Password sources, in the order libpq uses them: `PGPASSWORD`, then `.pgpass` (`PGPASSFILE`). With `auth = iam` the script asks the AWS CLI for a token with `aws rds generate-db-auth-token --hostname HOST --port PORT --username LOGIN --region REGION` for **that server's port**, and uses it as the password. The token is never printed. Use `sslmode` `require` or stronger with IAM.
 
@@ -139,8 +187,11 @@ Every setting is in this one file and **every setting must be present**: the scr
 | `output_dir` | `./reports` | Created when missing. |
 | `output_prefix` | `pg_perms` | Start of every file name. |
 | `output_formats` | `csv,html,txt` | Any of the three. |
-| `servers_file` | empty | Reserved for several servers in one run. |
-| `email`, `alert_emails`, `alert_from`, `mail_command` | `no`, empty | Reserved for e-mail. Keep `email = no`. |
+| `servers_file` | empty | The servers of a several-server run, one `HOST[:PORT]` per line (see *Several servers*). Empty = not used. |
+| `email` | `no` | `yes`: send the summary by e-mail after the reports are written (`--email` / `--no-email` for one run). |
+| `alert_emails` | empty | Recipients, comma-separated. Required when e-mail is on. |
+| `alert_from` | empty | Sender address. Empty = the mail program's default. |
+| `mail_command` | empty | `sendmail`, `mail`, `mailx` or a path; no arguments. Empty = the first one installed. |
 
 ## The reports
 
@@ -155,11 +206,15 @@ Every setting is in this one file and **every setting must be present**: the scr
 | Code | Meaning |
 |---|---|
 | 0 | Done, every database was checked. |
-| 1 | Usage error (options). |
-| 2 | Problem in the settings file. |
+| 1 | Usage error (options, or an unknown role / database / schema / object). |
+| 2 | Problem in the settings file or the servers file. |
 | 3 | Cannot connect or query. |
 | 4 | Cannot write the output. |
 | 5 | Reports written, but some databases could not be checked (listed as **Not checked**). |
+| 6 | Reports written, but at least one server of a servers file could not be read (listed as **UNREACHABLE** / **FAILED** with the reason). |
+| 7 | Reports written, but the e-mail could not be sent. |
+
+Code 1 also covers an unknown role, database, schema or object for `--role` / `--object`, and code 2 a bad servers file. When several apply, 7 wins over 6, and 6 over 5.
 
 ## Tests
 
@@ -170,7 +225,9 @@ PYTHON_PLAYWRIGHT=/path/to/python CHROME=/usr/bin/google-chrome tests/run_tests.
 shellcheck pg_perms_inventory.sh tests/run_tests.sh
 ```
 
-The suite starts **two throw-away servers on two ports** (default 55432 and 55433, `PG_PORT_A` / `PG_PORT_B`), each with its own password for the same login, SSL on and SCRAM, loads `tests/fixture.sql` (simulated `rdsadmin` / `rds_superuser`, group chains, a NOINHERIT member, databases that cannot be checked, secret-looking role settings, role names that try to break CSV and HTML, and in `orders` and `billing`: schemas, tables with the same and with different privileges, a column grant, functions, a procedure, types, row-level security policies, default privileges, a postgres_fdw server with user mappings that carry passwords, and a foreign table), and runs the script against both. It checks the CSV, HTML and TXT, masking, Excel-safety, the not-checked databases, the port-specific `.pgpass` and IAM token, that no `*` pattern is ever expanded by the shell (decoy files are in the working folder), that user-mapping options are hidden from a login that may not read them and masked for a superuser that may, and, from the server log, that the audit login only reads. Nothing outside a temporary folder is touched and nothing is installed. There is no CI yet.
+The suite also covers the views, several servers and e-mail (a stand-in `sendmail` / `mailx` saves the message; nothing is sent).
+
+The suite starts **two throw-away servers on two ports** (default 55432 and 55433, `PG_PORT_A` / `PG_PORT_B`), each with its own password for the same login, SSL on and SCRAM, loads `tests/fixture.sql` (simulated `rdsadmin` / `rds_superuser`, group chains, a NOINHERIT member, databases that cannot be checked, secret-looking role settings, role names that try to break CSV and HTML, and in `orders` and `billing`: schemas, tables with the same and with different privileges, a column grant, functions, a procedure, types, row-level security policies, default privileges, a postgres_fdw server with user mappings that carry passwords, and a foreign table), and runs the script against both. It checks the CSV, HTML and TXT, masking, Excel-safety, the not-checked databases, the port-specific `.pgpass` and IAM token, that no `*` pattern is ever expanded by the shell (decoy files are in the working folder), that user-mapping options are hidden from a login that may not read them and masked for a superuser that may, and, from the server log, that the audit login only reads. Nothing outside a temporary folder is touched and nothing is installed. The same suite runs in GitHub Actions on every push and pull request (`.github/workflows/ci.yml`): shellcheck, then the tests on PostgreSQL 14, 15, 16 and 17 with both servers on the same version, and on the mixed pairs 14 + 17 and 17 + 14, each with the two servers on ports 55432 and 55433.
 
 ## License
 

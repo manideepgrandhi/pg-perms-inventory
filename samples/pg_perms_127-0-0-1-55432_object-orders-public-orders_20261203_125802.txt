@@ -1,0 +1,53 @@
+PostgreSQL permissions inventory
+Server:      127.0.0.1:55432
+PostgreSQL:  PostgreSQL 17.12
+Generated:   2026-12-03 12:58:02 IST (2026-12-03 07:28:02 UTC)
+Scope:       database orders
+View:        reverse lookup of orders.public.orders: every role that can reach it and how
+Session:     read-only transaction, statement_timeout=30s
+Roles:       include *; exclude rds*,pg_*  (memberships in excluded roles are still listed)
+Schemas:     include *; exclude pg_catalog,information_schema,pg_toast
+Totals:      36 rows; 23 roles (13 logins, 10 groups); 6 need SET ROLE; 1 of 1 databases checked
+
+Databases
+  DATABASE  OWNER      ROLES  STATUS       WHO CAN CONNECT
+  orders    app_owner  13     checked      PUBLIC (all roles)
+
+== orders  (36 rows) ==
+  database  database         orders             app_owner (group)       OWNER                           direct                                   -- database owner; implicit full access on this database
+  database  database         orders             app_rw (group)          ALL                             app_rw → app_owner                       -- full access as a member of the database owner app_owner
+  database  database         orders             app_user (login)        ALL                             app_user → app_rw → app_owner            -- full access as a member of the database owner app_owner
+  database  database         orders             dba_manideep (login)    ALL                             dba_manideep → app_rw → app_owner        -- full access as a member of the database owner app_owner
+  database  database         orders             dba_manideep (login)    ALL                             dba_manideep → rds_superuser             [grantable]  -- full access as a member of rds_superuser (full_access_roles)
+  database  database         orders             postgres (login)        ALL                             direct                                   [grantable]  -- superuser: implicit full access; not repeated on schemas or objects
+  database  database         orders             secaudit_super (login)  ALL                             direct                                   [grantable]  -- superuser: implicit full access; not repeated on schemas or objects
+  database  database         orders             PUBLIC                  CONNECT                         PUBLIC                                 
+  database  predefined_role  pg_read_all_data   app_ro (group)          USAGE, SELECT                   app_ro → pg_read_all_data                -- pg_read_all_data: SELECT on all tables, views and sequences and USAGE on all schemas, whatever the object privileges say (row-level security still applies)
+  database  predefined_role  pg_read_all_data   etl_svc (login)         USAGE, SELECT                   etl_svc → app_ro → pg_read_all_data      [not effective]  [needs SET ROLE]  -- pg_read_all_data: SELECT on all tables, views and sequences and USAGE on all schemas, whatever the object privileges say (row-level security still applies); held through membership without INHERIT; effective only after SET ROLE pg_read_all_data
+  database  predefined_role  pg_read_all_data   report_user (login)     USAGE, SELECT                   report_user → app_ro → pg_read_all_data  [not effective]  [needs SET ROLE]  -- pg_read_all_data: SELECT on all tables, views and sequences and USAGE on all schemas, whatever the object privileges say (row-level security still applies); held through membership without INHERIT; effective only after SET ROLE pg_read_all_data
+  database  predefined_role  pg_write_all_data  etl_svc (login)         USAGE, INSERT, UPDATE, DELETE   etl_svc → pg_write_all_data              -- pg_write_all_data: INSERT, UPDATE and DELETE on all tables, views and sequences and USAGE on all schemas, whatever the object privileges say (row-level security still applies)
+  schema    schema           public             app_owner (group)       OWNER                           direct                                   -- schema owner; implicit USAGE and CREATE on this schema; owned by pg_database_owner, which is the database owner
+  schema    schema           public             app_rw (group)          ALL                             app_rw → app_owner                       -- full access as a member of app_owner, the schema owner
+  schema    schema           public             app_user (login)        ALL                             app_user → app_rw → app_owner            -- full access as a member of app_owner, the schema owner
+  schema    schema           public             dba_manideep (login)    ALL                             dba_manideep → app_rw → app_owner        -- full access as a member of app_owner, the schema owner
+  schema    schema           public             PUBLIC                  USAGE                           PUBLIC                                 
+  object    table            public.orders      app_owner (group)       OWNER                           direct                                   -- object owner; implicit full access
+  object    table            public.orders      app_ro (group)          SELECT                          direct                                 
+  object    table            public.orders      app_rw (group)          SELECT, INSERT, UPDATE, DELETE  direct                                 
+  object    table            public.orders      app_rw (group)          ALL                             app_rw → app_owner                       -- full access as a member of app_owner, the owner of this object
+  object    table            public.orders      app_user (login)        SELECT                          direct                                 
+  object    table            public.orders      app_user (login)        SELECT, INSERT, UPDATE, DELETE  app_user → app_rw                        -- inherited through the membership chain
+  object    table            public.orders      app_user (login)        ALL                             app_user → app_rw → app_owner            -- full access as a member of app_owner, the owner of this object
+  object    table            public.orders      chain_a (login)         SELECT                          chain_a → chain_b → chain_c              [not effective]  [needs SET ROLE]  -- held through membership without INHERIT; effective only after SET ROLE chain_c
+  object    table            public.orders      chain_b (group)         SELECT                          chain_b → chain_c                        [not effective]  [needs SET ROLE]  -- held through membership without INHERIT; effective only after SET ROLE chain_c
+  object    table            public.orders      chain_c (group)         SELECT                          direct                                 
+  object    table            public.orders      dba_manideep (login)    SELECT, INSERT, UPDATE, DELETE  dba_manideep → app_rw                    -- inherited through the membership chain
+  object    table            public.orders      dba_manideep (login)    ALL                             dba_manideep → app_rw → app_owner        -- full access as a member of app_owner, the owner of this object
+  object    table            public.orders      etl_svc (login)         SELECT, INSERT, UPDATE, DELETE  direct                                 
+  object    table            public.orders      etl_svc (login)         SELECT                          etl_svc → app_ro                         [not effective]  [needs SET ROLE]  -- held through membership without INHERIT; effective only after SET ROLE app_ro
+  object    table            public.orders      report_user (login)     SELECT                          report_user → app_ro                     [not effective]  [needs SET ROLE]  -- held through membership without INHERIT; effective only after SET ROLE app_ro
+  object    rls_policy       public.orders      app_rw (group)          UPDATE                          direct                                   -- policy orders_no_zero (restrictive); USING ((id > 0)); RLS enabled on public.orders; forced: the table owner is subject to it too
+  object    rls_policy       public.orders      app_user (login)        UPDATE                          app_user → app_rw                        -- policy orders_no_zero (restrictive); USING ((id > 0)); RLS enabled on public.orders; forced: the table owner is subject to it too; inherited through the membership chain
+  object    rls_policy       public.orders      dba_manideep (login)    UPDATE                          dba_manideep → app_rw                    -- policy orders_no_zero (restrictive); USING ((id > 0)); RLS enabled on public.orders; forced: the table owner is subject to it too; inherited through the membership chain
+  object    rls_policy       public.orders      PUBLIC                  SELECT                          PUBLIC                                   -- policy orders_read_all (permissive); USING (true); RLS enabled on public.orders; forced: the table owner is subject to it too
+

@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="auto">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PostgreSQL permissions inventory - 127.0.0.1:55432 - 2026-12-03 12:58:02 IST</title>
+<style>
+:root, :root[data-theme="light"] {
+  --bg: #f5f6f8; --fg: #1f2933; --muted: #52606d; --header: #232f3e;
+  --header-fg: #fff; --header-sub: #c9d1d9; --card: #fff; --border: #e6e9ee;
+  --th: #f0f3f7; --shadow: 0 1px 3px rgba(0,0,0,.12); --link: #1f5fa8;
+  --ok: #2e7d32; --warn: #e08a00; --low: #5c6bc0; --hover: #eef2f7;
+    --pill-yes-bg: #e7f5ea; --pill-yes: #137333; --pill-no-bg: #eef0f3; --pill-no: #52606d;
+  --pill-set-bg: #fff1d6; --pill-set: #8a5a00; --sel: #e8f0fe;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #1b1f24; --fg: #e6e9ee; --muted: #9aa5b1; --header: #12151a;
+    --header-fg: #f4f6f8; --header-sub: #9aa5b1; --card: #242a31; --border: #3a424c;
+    --th: #2c333c; --shadow: 0 1px 3px rgba(0,0,0,.45); --link: #7eb0e4; --hover: #2c333c;
+    --pill-yes-bg: #1c3a22; --pill-yes: #7bc47f; --pill-no-bg: #2c333c; --pill-no: #9aa5b1;
+    --pill-set-bg: #3a2f14; --pill-set: #ffd789; --sel: #2a3a4c;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #1b1f24; --fg: #e6e9ee; --muted: #9aa5b1; --header: #12151a;
+  --header-fg: #f4f6f8; --header-sub: #9aa5b1; --card: #242a31; --border: #3a424c;
+  --th: #2c333c; --shadow: 0 1px 3px rgba(0,0,0,.45); --link: #7eb0e4; --hover: #2c333c;
+  --pill-yes-bg: #1c3a22; --pill-yes: #7bc47f; --pill-no-bg: #2c333c; --pill-no: #9aa5b1;
+  --pill-set-bg: #3a2f14; --pill-set: #ffd789; --sel: #2a3a4c;
+}
+* { box-sizing: border-box; }
+body { font-family: -apple-system, Segoe UI, Roboto, Arial, sans-serif; margin: 0; background: var(--bg); color: var(--fg); font-size: 13px; }
+header { background: var(--header); color: var(--header-fg); padding: 16px 26px; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; align-items: flex-start; }
+header h1 { margin: 0; font-size: 21px; font-weight: 650; }
+header p { margin: 4px 0 0; color: var(--header-sub); font-size: 13px; max-width: 100ch; }
+.theme { display: flex; gap: 0; border: 1px solid #4b5563; border-radius: 6px; overflow: hidden; flex-shrink: 0; }
+.theme button { background: transparent; color: var(--header-sub); border: 0; padding: 5px 10px; font-size: 12px; font-weight: 650; cursor: pointer; }
+.theme button[aria-pressed="true"] { background: #3b4a5c; color: #fff; }
+main { padding: 16px 26px 40px; }
+.cards { display: flex; flex-wrap: wrap; gap: 10px; margin: 0 0 12px; }
+.card { background: var(--card); border-radius: 8px; padding: 10px 14px; min-width: 140px; box-shadow: var(--shadow); border-left: 5px solid #c3cad3; }
+.card .v { font-size: 24px; font-weight: 700; line-height: 1.15; }
+.card .l { font-size: 12.5px; font-weight: 600; margin-top: 2px; }
+.card .s { font-size: 11.5px; color: var(--muted); margin-top: 2px; max-width: 280px; }
+.card.c-tot { border-left-color: #232f3e; }
+.card.c-info { border-left-color: var(--low); }
+.card.c-info .v { color: var(--low); }
+.card.c-warn { border-left-color: var(--warn); }
+.card.c-warn .v { color: #b26a00; }
+h2 { font-size: 16px; margin: 18px 0 6px; }
+h2 .count { display: inline-block; font-size: 11px; font-weight: 600; background: var(--th); border: 1px solid var(--border); border-radius: 10px; padding: 1px 8px; margin-left: 8px; color: var(--muted); vertical-align: middle; }
+.desc, .hint { color: var(--muted); margin: 0 0 8px; }
+.hint { font-size: 12.5px; margin: 0 0 10px; }
+.toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 6px 0 14px; position: sticky; top: 0; background: var(--bg); padding: 8px 0; z-index: 2; }
+.toolbar label { color: var(--muted); font-size: 12.5px; }
+.toolbar select, .toolbar input[type="search"] { font-size: 13px; padding: 4px 8px; background: var(--card); color: var(--fg); border: 1px solid var(--border); border-radius: 4px; }
+.toolbar input[type="search"] { min-width: 220px; }
+#shown { color: var(--muted); font-size: 12.5px; margin-left: auto; }
+.twrap { overflow-x: auto; }
+table { border-collapse: collapse; background: var(--card); font-size: 12.5px; box-shadow: var(--shadow); margin-bottom: 8px; width: max-content; min-width: 100%; }
+th, td { padding: 6px 8px; text-align: left; vertical-align: top; border-top: 1px solid var(--border); white-space: nowrap; }
+th { background: var(--th); font-weight: 650; border-top: none; position: sticky; top: 0; z-index: 1; }
+td.notes, td.wrap { white-space: normal; max-width: 320px; overflow-wrap: anywhere; }
+tr.hide { display: none; }
+.pill { display: inline-block; min-width: 28px; padding: 1px 7px; border-radius: 10px; font-weight: 700; font-size: 11px; text-align: center; }
+.pill.yes { background: var(--pill-yes-bg); color: var(--pill-yes); }
+.pill.no { background: var(--pill-no-bg); color: var(--pill-no); }
+.pill.set { background: var(--pill-set-bg); color: var(--pill-set); }
+table.dblist { width: 100%; min-width: 0; }
+table.dblist td .s { margin-top: 3px; }
+tr.dbpick { cursor: pointer; }
+tr.dbpick:hover, tr.dbpick:focus-visible { background: var(--hover); }
+tr.dbpick.selected { background: var(--sel); }
+@media (max-width: 700px) { header, main { padding-left: 12px; padding-right: 12px; } }
+#inventory { scroll-margin-top: calc(var(--toolbar-h, 0px) + 8px); }
+
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>PostgreSQL permissions inventory</h1>
+    <p>Generated 2026-12-03 12:58:02 IST &middot; 2026-12-03 07:28:02 UTC &middot; 127.0.0.1:55432 &middot; PostgreSQL 17.12 &middot; database orders &middot; <strong>View: reverse lookup of orders.public.orders: every role that can reach it and how</strong> &middot; read-only transaction, statement_timeout=30s &middot; role include: * &middot; role exclude: rds*,pg_* (memberships in excluded roles are still listed) &middot; schema include: * &middot; schema exclude: pg_catalog,information_schema,pg_toast</p>
+  </div>
+  <div class="theme" role="group" aria-label="Theme">
+    <button type="button" data-theme-btn="auto" aria-pressed="true">Auto</button>
+    <button type="button" data-theme-btn="light" aria-pressed="false">Light</button>
+    <button type="button" data-theme-btn="dark" aria-pressed="false">Dark</button>
+  </div>
+</header>
+<main>
+  <h2 id="databases">Databases <span class="count">1</span></h2>
+  <p class="desc">Click a database to filter the privilege table (click again to clear). Owners, superusers and members of full-access roles are listed once per database or schema, not on every object. PUBLIC grants are always shown.</p>
+  <div class="twrap">
+    <table class="dblist">
+      <thead><tr><th>Database</th><th>Owner</th><th>Who can CONNECT</th><th>Roles with access</th><th>Status</th></tr></thead>
+      <tbody><tr class="dbpick" data-pick="orders" tabindex="0"><td>orders</td><td>app_owner</td><td class="wrap">PUBLIC (all roles)</td><td>13</td><td><span class="pill yes">Checked</span></td></tr></tbody>
+    </table>
+  </div>
+
+
+  <div class="cards" style="margin-top:14px"><div class="card c-tot"><div class="v">1</div><div class="l">Databases</div><div class="s">1 checked, 0 not checked</div></div><div class="card c-tot"><div class="v">23</div><div class="l">Roles</div><div class="s">13 logins, 10 group roles</div></div><div class="card c-tot"><div class="v">36</div><div class="l">Privilege rows</div><div class="s">grouped by role, object and access path</div></div><div class="card c-info"><div class="v">0</div><div class="l">Server</div><div class="s">attributes, memberships, settings, tablespaces, parameters</div></div><div class="card c-info"><div class="v">12</div><div class="l">Database</div><div class="s">owner, CONNECT / CREATE / TEMP, full access</div></div><div class="card c-info"><div class="v">5</div><div class="l">Schema</div><div class="s">owner, USAGE / CREATE, PUBLIC</div></div><div class="card c-info"><div class="v">19</div><div class="l">Object</div><div class="s">tables, views, sequences, functions, types, columns, row security</div></div><div class="card c-info"><div class="v">0</div><div class="l">Default</div><div class="s">ALTER DEFAULT PRIVILEGES</div></div><div class="card c-info"><div class="v">0</div><div class="l">Foreign data</div><div class="s">wrappers, servers, user mappings, foreign tables</div></div><div class="card c-warn"><div class="v">6</div><div class="l">Need SET ROLE</div><div class="s">held through a membership, not effective until SET ROLE</div></div><div class="card c-info"><div class="v">0</div><div class="l">Not checked</div><div class="s">every database could be checked</div></div></div>
+  <p class="hint">Each row is one privilege set for one grantee on one object through one access path (direct, a group chain, or PUBLIC). Privileges held through a membership are marked <strong>Effective = no</strong> and <strong>Needs SET ROLE = yes</strong> when the role does not inherit them. A role with the same privileges on every table (view, sequence, ...) of a schema has one row, "all tables (N)", with the names in the notes. Role-setting and foreign-data option values that match mask_patterns, and user-mapping passwords, are masked. A database marked Not checked could not be connected to by the audit login; its owner and CONNECT privileges still come from the server-wide list.</p>
+
+  <div class="toolbar">
+    <label for="f-role">Role</label>
+    <select id="f-role" aria-label="Filter by role"><option value="">All roles</option><option value="PUBLIC">PUBLIC</option><option value="app_owner">app_owner</option><option value="app_ro">app_ro</option><option value="app_rw">app_rw</option><option value="app_user">app_user</option><option value="chain_a">chain_a</option><option value="chain_b">chain_b</option><option value="chain_c">chain_c</option><option value="dba_manideep">dba_manideep</option><option value="etl_svc">etl_svc</option><option value="postgres">postgres</option><option value="report_user">report_user</option><option value="secaudit_super">secaudit_super</option></select>
+    <label for="f-level">Level</label>
+    <select id="f-level" aria-label="Filter by level"><option value="">All levels</option><option value="database">database</option><option value="schema">schema</option><option value="object">object</option></select>
+    <label for="f-db">Database</label>
+    <select id="f-db" aria-label="Filter by database"><option value="">All databases</option><option value="orders">orders</option></select>
+    <label for="f-text">Text</label>
+    <input type="search" id="f-text" placeholder="Search privilege, object, path…" aria-label="Filter by text">
+    <span id="shown"></span>
+  </div>
+
+  <h2 id="inventory">All privileges <span class="count" id="inv-count">36 rows</span></h2>
+  <div class="twrap">
+    <table>
+      <thead><tr><th>Database</th><th>Level</th><th>Object type</th><th>Schema</th><th>Object</th><th>Column</th><th>Grantee</th><th>Login</th><th>Privilege</th><th>Grantable</th><th>Granted by</th><th>Access path</th><th>Effective</th><th>Needs SET ROLE</th><th>Notes</th></tr></thead>
+      <tbody>
+<tr data-role="app_owner" data-level="database" data-db="orders" data-text="orders database database  orders  app_owner owner direct database owner; implicit full access on this database   "><td>orders</td><td>database</td><td>database</td><td></td><td class="wrap">orders</td><td></td><td>app_owner</td><td>no</td><td class="wrap">OWNER</td><td></td><td></td><td class="wrap">direct</td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td class="notes">database owner; implicit full access on this database</td></tr>
+<tr data-role="app_rw" data-level="database" data-db="orders" data-text="orders database database  orders  app_rw all app_rw → app_owner full access as a member of the database owner app_owner   "><td>orders</td><td>database</td><td>database</td><td></td><td class="wrap">orders</td><td></td><td>app_rw</td><td>no</td><td class="wrap">ALL</td><td></td><td></td><td class="wrap">app_rw → app_owner</td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td class="notes">full access as a member of the database owner app_owner</td></tr>
+<tr data-role="app_user" data-level="database" data-db="orders" data-text="orders database database  orders  app_user all app_user → app_rw → app_owner full access as a member of the database owner app_owner   "><td>orders</td><td>database</td><td>database</td><td></td><td class="wrap">orders</td><td></td><td>app_user</td><td>yes</td><td class="wrap">ALL</td><td></td><td></td><td class="wrap">app_user → app_rw → app_owner</td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td class="notes">full access as a member of the database owner app_owner</td></tr>
+<tr data-role="dba_manideep" data-level="database" data-db="orders" data-text="orders database database  orders  dba_manideep all dba_manideep → app_rw → app_owner full access as a member of the database owner app_owner   "><td>orders</td><td>database</td><td>database</td><td></td><td class="wrap">orders</td><td></td><td>dba_manideep</td><td>yes</td><td class="wrap">ALL</td><td></td><td></td><td class="wrap">dba_manideep → app_rw → app_owner</td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td class="notes">full access as a member of the database owner app_owner</td></tr>
+<tr data-role="dba_manideep" data-level="database" data-db="orders" data-text="orders database database  orders  dba_manideep all dba_manideep → rds_superuser full access as a member of rds_superuser (full_access_roles)   "><td>orders</td><td>database</td><td>database</td><td></td><td class="wrap">orders</td><td></td><td>dba_manideep</td><td>yes</td><td class="wrap">ALL</td><td>yes</td><td></td><td class="wrap">dba_manideep → rds_superuser</td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td class="notes">full access as a member of rds_superuser (full_access_roles)</td></tr>
+<tr data-role="postgres" data-level="database" data-db="orders" data-text="orders database database  orders  postgres all direct superuser: implicit full access; not repeated on schemas or objects   "><td>orders</td><td>database</td><td>database</td><td></td><td class="wrap">orders</td><td></td><td>postgres</td><td>yes</td><td class="wrap">ALL</td><td>yes</td><td></td><td class="wrap">direct</td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td class="notes">superuser: implicit full access; not repeated on schemas or objects</td></tr>
+<tr data-role="secaudit_super" data-level="database" data-db="orders" data-text="orders database database  orders  secaudit_super all direct superuser: implicit full access; not repeated on schemas or objects   "><td>orders</td><td>database</td><td>database</td><td></td><td class="wrap">orders</td><td></td><td>secaudit_super</td><td>yes</td><td class="wrap">ALL</td><td>yes</td><td></td><td class="wrap">direct</td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td class="notes">superuser: implicit full access; not repeated on schemas or objects</td></tr>
+<tr data-role="PUBLIC" data-level="database" data-db="orders" data-text="orders database database  orders  public connect public  app_owner  "><td>orders</td><td>database</td><td>database</td><td></td><td class="wrap">orders</td><td></td><td>PUBLIC</td><td></td><td class="wrap">CONNECT</td><td>no</td><td>app_owner</td><td class="wrap">PUBLIC</td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td class="notes"></td></tr>
+<tr data-role="app_ro" data-level="database" data-db="orders" data-text="orders database predefined_role  pg_read_all_data  app_ro usage, select app_ro → pg_read_all_data pg_read_all_data: select on all tables, views and sequences and usage on all schemas, whatever the object privileges say (row-level security still applies)   "><td>orders</td><td>database</td><td>predefined_role</td><td></td><td class="wrap">pg_read_all_data</td><td></td><td>app_ro</td><td>no</td><td class="wrap">USAGE, SELECT</td><td></td><td></td><td class="wrap">app_ro → pg_read_all_data</td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td class="notes">pg_read_all_data: SELECT on all tables, views and sequences and USAGE on all schemas, whatever the object privileges say (row-level security still applies)</td></tr>
+<tr data-role="etl_svc" data-level="database" data-db="orders" data-text="orders database predefined_role  pg_read_all_data  etl_svc usage, select etl_svc → app_ro → pg_read_all_data pg_read_all_data: select on all tables, views and sequences and usage on all schemas, whatever the object privileges say (row-level security still applies); held through membership without inherit; effective only after set role pg_read_all_data  needs set role not effective"><td>orders</td><td>database</td><td>predefined_role</td><td></td><td class="wrap">pg_read_all_data</td><td></td><td>etl_svc</td><td>yes</td><td class="wrap">USAGE, SELECT</td><td></td><td></td><td class="wrap">etl_svc → app_ro → pg_read_all_data</td><td><span class="pill no">no</span></td><td><span class="pill set">yes</span></td><td class="notes">pg_read_all_data: SELECT on all tables, views and sequences and USAGE on all schemas, whatever the object privileges say (row-level security still applies); held through membership without INHERIT; effective only after SET ROLE pg_read_all_data</td></tr>
+<tr data-role="report_user" data-level="database" data-db="orders" data-text="orders database predefined_role  pg_read_all_data  report_user usage, select report_user → app_ro → pg_read_all_data pg_read_all_data: select on all tables, views and sequences and usage on all schemas, whatever the object privileges say (row-level security still applies); held through membership without inherit; effective only after set role pg_read_all_data  needs set role not effective"><td>orders</td><td>database</td><td>predefined_role</td><td></td><td class="wrap">pg_read_all_data</td><td></td><td>report_user</td><td>yes</td><td class="wrap">USAGE, SELECT</td><td></td><td></td><td class="wrap">report_user → app_ro → pg_read_all_data</td><td><span class="pill no">no</span></td><td><span class="pill set">yes</span></td><td class="notes">pg_read_all_data: SELECT on all tables, views and sequences and USAGE on all schemas, whatever the object privileges say (row-level security still applies); held through membership without INHERIT; effective only after SET ROLE pg_read_all_data</td></tr>
+<tr data-role="etl_svc" data-level="database" data-db="orders" data-text="orders database predefined_role  pg_write_all_data  etl_svc usage, insert, update, delete etl_svc → pg_write_all_data pg_write_all_data: insert, update and delete on all tables, views and sequences and usage on all schemas, whatever the object privileges say (row-level security still applies)   "><td>orders</td><td>database</td><td>predefined_role</td><td></td><td class="wrap">pg_write_all_data</td><td></td><td>etl_svc</td><td>yes</td><td class="wrap">USAGE, INSERT, UPDATE, DELETE</td><td></td><td></td><td class="wrap">etl_svc → pg_write_all_data</td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td class="notes">pg_write_all_data: INSERT, UPDATE and DELETE on all tables, views and sequences and USAGE on all schemas, whatever the object privileges say (row-level security still applies)</td></tr>
+<tr data-role="app_owner" data-level="schema" data-db="orders" data-text="orders schema schema public public  app_owner owner direct schema owner; implicit usage and create on this schema; owned by pg_database_owner, which is the database owner   "><td>orders</td><td>schema</td><td>schema</td><td>public</td><td class="wrap">public</td><td></td><td>app_owner</td><td>no</td><td class="wrap">OWNER</td><td></td><td></td><td class="wrap">direct</td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td class="notes">schema owner; implicit USAGE and CREATE on this schema; owned by pg_database_owner, which is the database owner</td></tr>
+<tr data-role="app_rw" data-level="schema" data-db="orders" data-text="orders schema schema public public  app_rw all app_rw → app_owner full access as a member of app_owner, the schema owner   "><td>orders</td><td>schema</td><td>schema</td><td>public</td><td class="wrap">public</td><td></td><td>app_rw</td><td>no</td><td class="wrap">ALL</td><td></td><td></td><td class="wrap">app_rw → app_owner</td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td class="notes">full access as a member of app_owner, the schema owner</td></tr>
+<tr data-role="app_user" data-level="schema" data-db="orders" data-text="orders schema schema public public  app_user all app_user → app_rw → app_owner full access as a member of app_owner, the schema owner   "><td>orders</td><td>schema</td><td>schema</td><td>public</td><td class="wrap">public</td><td></td><td>app_user</td><td>yes</td><td class="wrap">ALL</td><td></td><td></td><td class="wrap">app_user → app_rw → app_owner</td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td class="notes">full access as a member of app_owner, the schema owner</td></tr>
+<tr data-role="dba_manideep" data-level="schema" data-db="orders" data-text="orders schema schema public public  dba_manideep all dba_manideep → app_rw → app_owner full access as a member of app_owner, the schema owner   "><td>orders</td><td>schema</td><td>schema</td><td>public</td><td class="wrap">public</td><td></td><td>dba_manideep</td><td>yes</td><td class="wrap">ALL</td><td></td><td></td><td class="wrap">dba_manideep → app_rw → app_owner</td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td class="notes">full access as a member of app_owner, the schema owner</td></tr>
+<tr data-role="PUBLIC" data-level="schema" data-db="orders" data-text="orders schema schema public public  public usage public  pg_database_owner  "><td>orders</td><td>schema</td><td>schema</td><td>public</td><td class="wrap">public</td><td></td><td>PUBLIC</td><td></td><td class="wrap">USAGE</td><td>no</td><td>pg_database_owner</td><td class="wrap">PUBLIC</td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td class="notes"></td></tr>
+<tr data-role="app_owner" data-level="object" data-db="orders" data-text="orders object table public orders  app_owner owner direct object owner; implicit full access   "><td>orders</td><td>object</td><td>table</td><td>public</td><td class="wrap">orders</td><td></td><td>app_owner</td><td>no</td><td class="wrap">OWNER</td><td></td><td></td><td class="wrap">direct</td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td class="notes">object owner; implicit full access</td></tr>
+<tr data-role="app_ro" data-level="object" data-db="orders" data-text="orders object table public orders  app_ro select direct  app_owner  "><td>orders</td><td>object</td><td>table</td><td>public</td><td class="wrap">orders</td><td></td><td>app_ro</td><td>no</td><td class="wrap">SELECT</td><td>no</td><td>app_owner</td><td class="wrap">direct</td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td class="notes"></td></tr>
+<tr data-role="app_rw" data-level="object" data-db="orders" data-text="orders object table public orders  app_rw select, insert, update, delete direct  app_owner  "><td>orders</td><td>object</td><td>table</td><td>public</td><td class="wrap">orders</td><td></td><td>app_rw</td><td>no</td><td class="wrap">SELECT, INSERT, UPDATE, DELETE</td><td>no</td><td>app_owner</td><td class="wrap">direct</td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td class="notes"></td></tr>
+<tr data-role="app_rw" data-level="object" data-db="orders" data-text="orders object table public orders  app_rw all app_rw → app_owner full access as a member of app_owner, the owner of this object   "><td>orders</td><td>object</td><td>table</td><td>public</td><td class="wrap">orders</td><td></td><td>app_rw</td><td>no</td><td class="wrap">ALL</td><td></td><td></td><td class="wrap">app_rw → app_owner</td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td class="notes">full access as a member of app_owner, the owner of this object</td></tr>
+<tr data-role="app_user" data-level="object" data-db="orders" data-text="orders object table public orders  app_user select direct  app_owner  "><td>orders</td><td>object</td><td>table</td><td>public</td><td class="wrap">orders</td><td></td><td>app_user</td><td>yes</td><td class="wrap">SELECT</td><td>no</td><td>app_owner</td><td class="wrap">direct</td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td class="notes"></td></tr>
+<tr data-role="app_user" data-level="object" data-db="orders" data-text="orders object table public orders  app_user select, insert, update, delete app_user → app_rw inherited through the membership chain app_owner  "><td>orders</td><td>object</td><td>table</td><td>public</td><td class="wrap">orders</td><td></td><td>app_user</td><td>yes</td><td class="wrap">SELECT, INSERT, UPDATE, DELETE</td><td>no</td><td>app_owner</td><td class="wrap">app_user → app_rw</td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td class="notes">inherited through the membership chain</td></tr>
+<tr data-role="app_user" data-level="object" data-db="orders" data-text="orders object table public orders  app_user all app_user → app_rw → app_owner full access as a member of app_owner, the owner of this object   "><td>orders</td><td>object</td><td>table</td><td>public</td><td class="wrap">orders</td><td></td><td>app_user</td><td>yes</td><td class="wrap">ALL</td><td></td><td></td><td class="wrap">app_user → app_rw → app_owner</td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td class="notes">full access as a member of app_owner, the owner of this object</td></tr>
+<tr data-role="chain_a" data-level="object" data-db="orders" data-text="orders object table public orders  chain_a select chain_a → chain_b → chain_c held through membership without inherit; effective only after set role chain_c app_owner needs set role not effective"><td>orders</td><td>object</td><td>table</td><td>public</td><td class="wrap">orders</td><td></td><td>chain_a</td><td>yes</td><td class="wrap">SELECT</td><td>no</td><td>app_owner</td><td class="wrap">chain_a → chain_b → chain_c</td><td><span class="pill no">no</span></td><td><span class="pill set">yes</span></td><td class="notes">held through membership without INHERIT; effective only after SET ROLE chain_c</td></tr>
+<tr data-role="chain_b" data-level="object" data-db="orders" data-text="orders object table public orders  chain_b select chain_b → chain_c held through membership without inherit; effective only after set role chain_c app_owner needs set role not effective"><td>orders</td><td>object</td><td>table</td><td>public</td><td class="wrap">orders</td><td></td><td>chain_b</td><td>no</td><td class="wrap">SELECT</td><td>no</td><td>app_owner</td><td class="wrap">chain_b → chain_c</td><td><span class="pill no">no</span></td><td><span class="pill set">yes</span></td><td class="notes">held through membership without INHERIT; effective only after SET ROLE chain_c</td></tr>
+<tr data-role="chain_c" data-level="object" data-db="orders" data-text="orders object table public orders  chain_c select direct  app_owner  "><td>orders</td><td>object</td><td>table</td><td>public</td><td class="wrap">orders</td><td></td><td>chain_c</td><td>no</td><td class="wrap">SELECT</td><td>no</td><td>app_owner</td><td class="wrap">direct</td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td class="notes"></td></tr>
+<tr data-role="dba_manideep" data-level="object" data-db="orders" data-text="orders object table public orders  dba_manideep select, insert, update, delete dba_manideep → app_rw inherited through the membership chain app_owner  "><td>orders</td><td>object</td><td>table</td><td>public</td><td class="wrap">orders</td><td></td><td>dba_manideep</td><td>yes</td><td class="wrap">SELECT, INSERT, UPDATE, DELETE</td><td>no</td><td>app_owner</td><td class="wrap">dba_manideep → app_rw</td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td class="notes">inherited through the membership chain</td></tr>
+<tr data-role="dba_manideep" data-level="object" data-db="orders" data-text="orders object table public orders  dba_manideep all dba_manideep → app_rw → app_owner full access as a member of app_owner, the owner of this object   "><td>orders</td><td>object</td><td>table</td><td>public</td><td class="wrap">orders</td><td></td><td>dba_manideep</td><td>yes</td><td class="wrap">ALL</td><td></td><td></td><td class="wrap">dba_manideep → app_rw → app_owner</td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td class="notes">full access as a member of app_owner, the owner of this object</td></tr>
+<tr data-role="etl_svc" data-level="object" data-db="orders" data-text="orders object table public orders  etl_svc select, insert, update, delete direct  app_owner  "><td>orders</td><td>object</td><td>table</td><td>public</td><td class="wrap">orders</td><td></td><td>etl_svc</td><td>yes</td><td class="wrap">SELECT, INSERT, UPDATE, DELETE</td><td>no</td><td>app_owner</td><td class="wrap">direct</td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td class="notes"></td></tr>
+<tr data-role="etl_svc" data-level="object" data-db="orders" data-text="orders object table public orders  etl_svc select etl_svc → app_ro held through membership without inherit; effective only after set role app_ro app_owner needs set role not effective"><td>orders</td><td>object</td><td>table</td><td>public</td><td class="wrap">orders</td><td></td><td>etl_svc</td><td>yes</td><td class="wrap">SELECT</td><td>no</td><td>app_owner</td><td class="wrap">etl_svc → app_ro</td><td><span class="pill no">no</span></td><td><span class="pill set">yes</span></td><td class="notes">held through membership without INHERIT; effective only after SET ROLE app_ro</td></tr>
+<tr data-role="report_user" data-level="object" data-db="orders" data-text="orders object table public orders  report_user select report_user → app_ro held through membership without inherit; effective only after set role app_ro app_owner needs set role not effective"><td>orders</td><td>object</td><td>table</td><td>public</td><td class="wrap">orders</td><td></td><td>report_user</td><td>yes</td><td class="wrap">SELECT</td><td>no</td><td>app_owner</td><td class="wrap">report_user → app_ro</td><td><span class="pill no">no</span></td><td><span class="pill set">yes</span></td><td class="notes">held through membership without INHERIT; effective only after SET ROLE app_ro</td></tr>
+<tr data-role="app_rw" data-level="object" data-db="orders" data-text="orders object rls_policy public orders  app_rw update direct policy orders_no_zero (restrictive); using ((id &gt; 0)); rls enabled on public.orders; forced: the table owner is subject to it too   "><td>orders</td><td>object</td><td>rls_policy</td><td>public</td><td class="wrap">orders</td><td></td><td>app_rw</td><td>no</td><td class="wrap">UPDATE</td><td></td><td></td><td class="wrap">direct</td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td class="notes">policy orders_no_zero (restrictive); USING ((id &gt; 0)); RLS enabled on public.orders; forced: the table owner is subject to it too</td></tr>
+<tr data-role="app_user" data-level="object" data-db="orders" data-text="orders object rls_policy public orders  app_user update app_user → app_rw policy orders_no_zero (restrictive); using ((id &gt; 0)); rls enabled on public.orders; forced: the table owner is subject to it too; inherited through the membership chain   "><td>orders</td><td>object</td><td>rls_policy</td><td>public</td><td class="wrap">orders</td><td></td><td>app_user</td><td>yes</td><td class="wrap">UPDATE</td><td></td><td></td><td class="wrap">app_user → app_rw</td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td class="notes">policy orders_no_zero (restrictive); USING ((id &gt; 0)); RLS enabled on public.orders; forced: the table owner is subject to it too; inherited through the membership chain</td></tr>
+<tr data-role="dba_manideep" data-level="object" data-db="orders" data-text="orders object rls_policy public orders  dba_manideep update dba_manideep → app_rw policy orders_no_zero (restrictive); using ((id &gt; 0)); rls enabled on public.orders; forced: the table owner is subject to it too; inherited through the membership chain   "><td>orders</td><td>object</td><td>rls_policy</td><td>public</td><td class="wrap">orders</td><td></td><td>dba_manideep</td><td>yes</td><td class="wrap">UPDATE</td><td></td><td></td><td class="wrap">dba_manideep → app_rw</td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td class="notes">policy orders_no_zero (restrictive); USING ((id &gt; 0)); RLS enabled on public.orders; forced: the table owner is subject to it too; inherited through the membership chain</td></tr>
+<tr data-role="PUBLIC" data-level="object" data-db="orders" data-text="orders object rls_policy public orders  public select public policy orders_read_all (permissive); using (true); rls enabled on public.orders; forced: the table owner is subject to it too   "><td>orders</td><td>object</td><td>rls_policy</td><td>public</td><td class="wrap">orders</td><td></td><td>PUBLIC</td><td></td><td class="wrap">SELECT</td><td></td><td></td><td class="wrap">PUBLIC</td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td class="notes">policy orders_read_all (permissive); USING (true); RLS enabled on public.orders; forced: the table owner is subject to it too</td></tr>
+      </tbody>
+    </table>
+  </div>
+</main>
+<script>
+(function () {
+  var root = document.documentElement;
+  var role = document.getElementById('f-role');
+  var level = document.getElementById('f-level');
+  var db = document.getElementById('f-db');
+  var text = document.getElementById('f-text');
+  var shown = document.getElementById('shown');
+  var inv = document.getElementById('inv-count');
+  var rows = Array.prototype.slice.call(document.querySelectorAll('tbody tr[data-level]'));
+  var picks = Array.prototype.slice.call(document.querySelectorAll('tr.dbpick'));
+
+  function apply() {
+    var r = role.value, lv = level.value, d = db.value, q = (text.value || '').trim().toLowerCase();
+    var n = 0;
+    rows.forEach(function (tr) {
+      var ok = true;
+      if (r && tr.getAttribute('data-role') !== r) ok = false;
+      if (ok && lv && tr.getAttribute('data-level') !== lv) ok = false;
+      if (ok && d && tr.getAttribute('data-db') !== d) ok = false;
+      if (ok && q && (tr.getAttribute('data-text') || '').indexOf(q) === -1) ok = false;
+      tr.classList.toggle('hide', !ok);
+      if (ok) n++;
+    });
+    shown.textContent = n + ' of ' + rows.length + ' rows';
+    inv.textContent = n + ' of ' + rows.length + ' rows';
+    picks.forEach(function (p) {
+      p.classList.toggle('selected', d && p.getAttribute('data-pick') === d);
+    });
+  }
+
+  function setDb(value) {
+    db.value = value;
+    apply();
+    var invEl = document.getElementById('inventory');
+    if (value && invEl) invEl.scrollIntoView({block: 'start', behavior: 'smooth'});
+  }
+
+  role.addEventListener('change', apply);
+  level.addEventListener('change', apply);
+  db.addEventListener('change', apply);
+  text.addEventListener('input', apply);
+  picks.forEach(function (p) {
+    p.addEventListener('click', function () {
+      var v = p.getAttribute('data-pick');
+      setDb(db.value === v ? '' : v);
+    });
+    p.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); p.click(); }
+    });
+  });
+  apply();
+
+  // jumping to the table must not hide its title behind the sticky filter bar
+  var bar = document.querySelector('.toolbar');
+  function placeBar() { if (bar) root.style.setProperty('--toolbar-h', bar.offsetHeight + 'px'); }
+  placeBar();
+  window.addEventListener("resize", placeBar);
+
+  function setTheme(t) {
+    root.setAttribute('data-theme', t);
+    document.querySelectorAll('[data-theme-btn]').forEach(function (b) {
+      b.setAttribute('aria-pressed', b.getAttribute('data-theme-btn') === t ? 'true' : 'false');
+    });
+  }
+  document.querySelectorAll('[data-theme-btn]').forEach(function (b) {
+    b.addEventListener('click', function () { setTheme(b.getAttribute('data-theme-btn')); });
+  });
+})();
+
+</script>
+</body>
+</html>
