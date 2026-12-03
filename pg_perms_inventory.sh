@@ -18,13 +18,17 @@
 # Privileges of the same role on the same object through the same access path (direct, a group chain such as
 # app_user -> app_rw -> app_owner, or PUBLIC) are comma-joined on one row.
 # Output: Excel-safe CSV, one HTML page and one text report (settings: output_formats), full paths printed at the end.
+# Views of the same inventory:
+#   --role NAME      only the rows of that role: its own and the ones it inherits (all levels)
+#   --object SPEC    reverse lookup: every role that can reach a schema or an object and how (SPEC: DB.SCHEMA.OBJECT, SCHEMA.OBJECT or SCHEMA)
 #
 # Read-only: every query runs in a BEGIN READ ONLY transaction with the statement_timeout from the settings file,
 # reads system catalogs only, and installs nothing on the server.
 # Every setting lives in pg_perms_inventory.conf (next to this script, or --conf FILE). There are no built-in values.
 # Needs: bash 4.4+, psql, jq 1.6+; the AWS CLI only with auth = iam.
 #
-# Exit codes: 0 ok, 1 usage error, 2 settings file problem, 3 cannot connect or query, 4 cannot write output,
+# Exit codes: 0 ok, 1 usage error (also an unknown role, database, schema or object), 2 settings file problem,
+#             3 cannot connect or query, 4 cannot write output,
 #             5 reports written, but some databases could not be checked (listed as "not checked").
 set -uo pipefail
 set -f   # no file name expansion anywhere: patterns such as pg_* and rds* always stay literal
@@ -51,6 +55,14 @@ What to inventory (--server needs --db or --all-dbs):
   -s, --server HOST[:PORT] Server host name (cluster endpoint), HOST:PORT, [IPv6]:PORT, or a socket folder starting with /
   -d, --db NAME            Inventory this one database (server-level rows are always included)
   -a, --all-dbs            Inventory every database on the server except skip_databases
+
+Views (the same inventory, filtered; the file names say which view):
+      --role NAME          Only the rows of this role: its own and inherited ones, at every level
+      --with-public        With --role: also the PUBLIC rows (what every role gets)
+      --object SPEC        Every role that can reach a schema or an object, and how (direct, group chain, PUBLIC, owner,
+                           superuser, predefined role, with column and row-security notes).
+                           SPEC is DB.SCHEMA.OBJECT, SCHEMA.OBJECT or SCHEMA; quote a name that holds a dot: '"my.schema".orders'.
+                           With DB in SPEC, --db / --all-dbs are not needed.
 
 Settings (each overrides the value in pg_perms_inventory.conf for this run):
   -c, --conf FILE          Settings file                     [default: pg_perms_inventory.conf next to the script]
@@ -163,6 +175,7 @@ validate_conf() {
 
 # ---------------------------------------------------------------------------- arguments
 SERVER=""; DB=""; ALL_DBS=0; CONF_FILE=""; CHECK_CONF=0
+ROLE=""; WITH_PUBLIC=0; OBJECT_SPEC=""; OBJ_DB=""; OBJ_SCHEMA=""; OBJ_NAME=""
 parse_args() {
     while (( $# )); do
         case $1 in
@@ -178,6 +191,9 @@ parse_args() {
             --aws-region)      [[ $# -ge 2 ]] || die 1 "$1 needs a value"; CLI_SET[aws_region]=$2; shift 2 ;;
             -o|--output-dir)   [[ $# -ge 2 ]] || die 1 "$1 needs a value"; CLI_SET[output_dir]=$2; shift 2 ;;
             --formats)         [[ $# -ge 2 ]] || die 1 "$1 needs a value"; CLI_SET[output_formats]=$2; shift 2 ;;
+            --role)            [[ $# -ge 2 ]] || die 1 "$1 needs a value"; ROLE=$2; [[ -n "$ROLE" ]] || die 1 "--role must not be empty"; shift 2 ;;
+            --with-public)     WITH_PUBLIC=1; shift ;;
+            --object)          [[ $# -ge 2 ]] || die 1 "$1 needs a value"; OBJECT_SPEC=$2; shift 2 ;;
             --check-conf)      CHECK_CONF=1; shift ;;
             -V|--version)      echo "pg_perms_inventory.sh $SCRIPT_VERSION"; exit 0 ;;
             -h|--help)         usage; exit 0 ;;
@@ -186,7 +202,30 @@ parse_args() {
         esac
     done
     (( ALL_DBS )) && [[ -n "$DB" ]] && die 1 "use --db NAME or --all-dbs, not both"
+    (( WITH_PUBLIC )) && [[ -z "$ROLE" ]] && die 1 "--with-public only makes sense with --role NAME"
     return 0
+}
+
+# parse_object SPEC: DB.SCHEMA.OBJECT, SCHEMA.OBJECT or SCHEMA into OBJ_DB, OBJ_SCHEMA, OBJ_NAME. A part may be "double quoted" to hold a dot.
+parse_object() {
+    local s=$1 ch cur="" q=0 i n
+    local -a parts=()
+    for (( i = 0; i < ${#s}; i++ )); do
+        ch=${s:i:1}
+        if [[ "$ch" == '"' ]]; then q=$(( 1 - q ))
+        elif [[ "$ch" == . && $q -eq 0 ]]; then parts+=("$cur"); cur=""
+        else cur+=$ch; fi
+    done
+    (( q == 0 )) || die 1 "--object '$s': a double quote is not closed"
+    parts+=("$cur")
+    n=${#parts[@]}
+    for ch in "${parts[@]}"; do [[ -n "$ch" ]] || die 1 "--object '$s': a part between the dots is empty (use DB.SCHEMA.OBJECT, SCHEMA.OBJECT or SCHEMA)"; done
+    case $n in
+        1) OBJ_SCHEMA=${parts[0]} ;;
+        2) OBJ_SCHEMA=${parts[0]}; OBJ_NAME=${parts[1]} ;;
+        3) OBJ_DB=${parts[0]}; OBJ_SCHEMA=${parts[1]}; OBJ_NAME=${parts[2]} ;;
+        *) die 1 "--object '$s': too many parts (use DB.SCHEMA.OBJECT, SCHEMA.OBJECT or SCHEMA; quote a name that holds a dot)" ;;
+    esac
 }
 
 # split_server VALUE: sets HOST and (when the value carries one) SERVER_PORT. Accepts HOST, HOST:PORT, [IPv6], [IPv6]:PORT,
@@ -291,6 +330,7 @@ main() {
     load_conf "$CONF_FILE"
     apply_cli
     validate_conf
+    [[ -z "$OBJECT_SPEC" ]] || parse_object "$OBJECT_SPEC"
     [[ -z "$SERVER" ]] || { split_server "$SERVER"; resolve_port; }
     if (( CHECK_CONF )); then
         show_conf
@@ -298,6 +338,10 @@ main() {
         exit 0
     fi
     [[ -n "$SERVER" ]] || die 1 "--server is required (see --help)"
+    if [[ -n "$OBJ_DB" ]]; then
+        [[ -z "$DB" || "$DB" == "$OBJ_DB" ]] || die 1 "--db $DB and --object $OBJECT_SPEC name different databases"
+        (( ALL_DBS )) || DB=$OBJ_DB
+    fi
     (( ALL_DBS )) || [[ -n "$DB" ]] || die 1 "give --db NAME or --all-dbs (see --help)"
     command -v psql >/dev/null 2>&1 || die 1 "psql is required"
     local skip_json; skip_json=$(list_json "${CONF[skip_databases]}")
@@ -331,6 +375,13 @@ main() {
     version_short=$(jq -r '.version | (capture("^(?<v>PostgreSQL [0-9.]+)") | .v) // .' "$TMP/facts.json")
     log_info "connected: $version_short (read-only transaction, statement_timeout=$(jq -r '.statement_timeout' "$TMP/facts.json"))"
     [[ "$(jq -r '.read_only' "$TMP/facts.json")" == on ]] || die 3 "the session is not read-only; refusing to continue"
+
+    if [[ -n "$ROLE" ]]; then
+        jq -e --arg r "$ROLE" 'any(.roles[]; .name == $r)' "$TMP/facts.json" >/dev/null || die 1 "role $ROLE does not exist on $HOST:$PORT"
+        jq -e -L "$LIBDIR" --arg r "$ROLE" --argjson inc "$(list_json "${CONF[role_include]}")" --argjson exc "$(list_json "${CONF[role_exclude]}")" \
+            'include "common"; ($r | globmatch($inc; null)) and (($r | globmatch($exc; null)) | not)' "$TMP/facts.json" >/dev/null \
+            || die 1 "role $ROLE is hidden by role_include / role_exclude in the settings file, so it is never listed"
+    fi
 
     # ---- which databases
     local scope_json scope_label
@@ -384,13 +435,34 @@ main() {
        --argjson full "$(list_json "${CONF[full_access_roles]}")" --argjson masks "$(list_json "${CONF[mask_patterns]}")" \
        --argjson scope "$scope_json" --argjson status "$status" --argjson owners_once "$owners_once" \
        --argjson collapse "$collapse" --argjson names_max "${CONF[collapse_names_max]}" --slurpfile dbf "$TMP/dbfacts.json" -L "$LIBDIR" \
+       --arg role "$ROLE" --argjson with_public "$([[ $WITH_PUBLIC -eq 1 ]] && echo true || echo false)" \
+       --argjson target "$([[ -z "$OBJECT_SPEC" ]] && echo null || jq -nc --arg d "$OBJ_DB" --arg s "$OBJ_SCHEMA" --arg n "$OBJ_NAME" '{db: (if $d == "" then null else $d end), schema: $s, name: (if $n == "" then null else $n end)}')" \
        --arg host "$HOST" --argjson port "$PORT" --arg collected "$collected" \
        -f "$LIBDIR/inventory.jq" "$TMP/facts.json" >"$TMP/bundle.json" 2>"$TMP/jq.err" \
        || die 3 "could not build the inventory: $(head -n1 "$TMP/jq.err")"
+    if [[ -n "$OBJECT_SPEC" ]]; then
+        local lk_err hint
+        lk_err=$(jq -r '.lookup.error // empty' "$TMP/bundle.json")
+        if [[ -n "$lk_err" ]]; then
+            hint=$(jq -nr -L "$LIBDIR" --arg s "$OBJ_SCHEMA" --argjson inc "$schema_inc" --argjson exc "$schema_exc" \
+                'include "common"; if any($exc[]; . as $re | $s | test($re)) then " (the settings file hides this schema: schema_exclude)" elif (any($inc[]; . as $re | $s | test($re)) | not) then " (the settings file does not list this schema: schema_include)" else "" end')
+            die 1 "--object $OBJECT_SPEC: $lk_err$hint"
+        fi
+    fi
+    local view_label="" view_tag=""
+    if [[ -n "$OBJECT_SPEC" ]]; then
+        view_label="reverse lookup of ${OBJ_DB:+$OBJ_DB.}$OBJ_SCHEMA${OBJ_NAME:+.$OBJ_NAME}: every role that can reach it and how"
+        view_tag="object-${OBJ_DB:+$OBJ_DB-}$OBJ_SCHEMA${OBJ_NAME:+-$OBJ_NAME}"
+    fi
+    if [[ -n "$ROLE" ]]; then
+        view_label=${view_label:+$view_label; }"role $ROLE only (its own and inherited rows$([[ $WITH_PUBLIC -eq 1 ]] && echo ', and PUBLIC'))"
+        view_tag=${view_tag:+$view_tag-}"role-$ROLE"
+    fi
+    view_tag=${view_tag//[^A-Za-z0-9_-]/-}; view_tag=${view_tag:0:80}
     local info
-    info=$(jq -nc --arg v "$version_short" --arg utc "$utc" --arg scope "$scope_label" --arg ri "${CONF[role_include]}" \
+    info=$(jq -nc --arg view "$view_label"  --arg v "$version_short" --arg utc "$utc" --arg scope "$scope_label" --arg ri "${CONF[role_include]}" \
         --arg re "${CONF[role_exclude]:-(none)}" --arg si "${CONF[schema_include]}" --arg se "${CONF[schema_exclude]:-(none)}" \
-        '{version_short: $v, generated_utc: $utc, scope_label: $scope, role_include: $ri, role_exclude: $re, schema_include: $si, schema_exclude: $se}')
+        '{view_label: $view, version_short: $v, generated_utc: $utc, scope_label: $scope, role_include: $ri, role_exclude: $re, schema_include: $si, schema_exclude: $se}')
     log_info "roles: $(jq -r '.summary | "\(.roles) (\(.logins) logins, \(.groups) group roles)"' "$TMP/bundle.json"); PUBLIC grants always included"
     log_info "rows: $(jq -r '.summary | "server \(.server_rows), database \(.database_rows), schema \(.schema_rows), object \(.object_rows), default \(.default_rows), fdw \(.fdw_rows)"' "$TMP/bundle.json"); total $(jq -r '.summary.rows' "$TMP/bundle.json") (need SET ROLE: $(jq -r '.summary.needs_set_role' "$TMP/bundle.json")); grouped by role, object and access path"
 
@@ -401,7 +473,7 @@ main() {
     if [[ "$HOST" == /* ]]; then short=${HOST##*/}; elif [[ "$HOST" =~ ^[0-9.]+$ || "$HOST" == *:* ]]; then short=$HOST; else short=${HOST%%.*}; fi
     short=${short//[^A-Za-z0-9_-]/-}
     [[ "$PORT" == "${CONF[default_port]}" ]] || short="$short-$PORT"
-    base="$outdir/${CONF[output_prefix]}_${short}_${stamp}"
+    base="$outdir/${CONF[output_prefix]}_${short}${view_tag:+_$view_tag}_${stamp}"
     local -a written=()
     while IFS= read -r fmt; do
         case $fmt in

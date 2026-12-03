@@ -283,7 +283,8 @@ jqok "default: per creating role, schema and object type" "$CSV_A" 'any(.[]; .le
 jqok "default: sequences and another schema" "$CSV_A" 'any(.[]; .level=="default" and .object_type=="sequence" and .grantee=="app_rw") and any(.[]; .level=="default" and .object_type=="table" and .schema=="reporting" and .grantee=="app_ro" and .privilege=="SELECT")'
 jqok "default: a global default that revokes the PUBLIC default is shown" "$CSV_A" 'any(.[]; .level=="default" and .object_type=="function" and .schema=="" and .grantee=="PUBLIC" and .privilege=="NONE" and (.notes|test("global default")))'
 jqok "default: the creating role is not repeated as a grantee" "$CSV_A" 'all(.[]; (.level=="default" and .grantee=="app_owner") | not)'
-jqok "default: group chains are not expanded" "$CSV_A" 'all(.[]; (.level=="default" and .access_path != "direct" and .access_path != "PUBLIC") | not)'
+jqok "default: members of a grantee group are listed with their chain (what future objects will reach)" "$CSV_A" 'any(.[]; .level=="default" and .grantee=="app_user" and .access_path=="app_user → app_rw" and .effective=="yes")'
+jqok "default: a NOINHERIT member of a grantee group is not effective" "$CSV_A" 'any(.[]; .level=="default" and .grantee=="report_user" and .access_path=="report_user → app_ro" and .effective=="no" and .needs_set_role=="yes")'
 
 echo "== foreign data"
 jqok "fdw: wrapper USAGE (grantable) and its owner" "$CSV_A" 'any(.[]; .level=="fdw" and .object_type=="foreign_data_wrapper" and .object=="postgres_fdw" and .grantee=="app_owner" and .privilege=="USAGE" and .grantable=="yes") and any(.[]; .object_type=="foreign_data_wrapper" and .object=="postgres_fdw" and .grantee=="postgres" and .privilege=="OWNER")'
@@ -385,6 +386,88 @@ run timeout --conf "$T/tmo.conf" --server "$SRV_A" --db orders -o "$OUT/timeout"
 run relative --server "$SRV_A" --db orders --formats csv -o ./rel_reports
 [[ -d "$WORK/rel_reports" ]] && ok || bad "a relative output folder is created where the script is run"
 case "$(cat "$OUT/relative.out")" in *"  $WORK/rel_reports/"*|*"  /"*"rel_reports/"*) ok ;; *) bad "even for a relative output folder the printed path is full" ;; esac
+
+echo "== effective access: chains, NOINHERIT, predefined roles"
+jqok "chain_a -> chain_b -> chain_c: the last hop does not inherit, so SELECT is not effective, only after SET ROLE" "$CSV_A" 'any(.[]; .database=="orders" and .object=="orders" and .grantee=="chain_a" and .access_path=="chain_a → chain_b → chain_c" and .effective=="no" and .needs_set_role=="yes")'
+jqok "chain_b -> chain_c: a NOINHERIT group does not inherit its own group" "$CSV_A" 'any(.[]; .database=="orders" and .object=="orders" and .grantee=="chain_b" and .access_path=="chain_b → chain_c" and .effective=="no")'
+jqok "chain_c holds the SELECT directly and effectively" "$CSV_A" 'any(.[]; .database=="orders" and .object=="orders" and .grantee=="chain_c" and .access_path=="direct" and .effective=="yes" and .needs_set_role=="no")'
+jqok "a three-hop chain with inheriting hops is shown as app_user -> app_rw -> app_owner" "$CSV_A" 'any(.[]; .database=="orders" and .grantee=="app_user" and .access_path=="app_user → app_rw → app_owner" and .effective=="yes")'
+jqok "a NOINHERIT login (report_user) holds the group privileges only after SET ROLE" "$CSV_A" 'any(.[]; .database=="orders" and .object_type=="schema" and .grantee=="report_user" and .access_path=="report_user → app_ro" and .effective=="no" and .needs_set_role=="yes")'
+jqok "predefined: a direct member of pg_write_all_data holds INSERT, UPDATE, DELETE, USAGE effectively in every checked database" "$CSV_A" '[.[] | select(.object_type=="predefined_role" and .object=="pg_write_all_data" and .grantee=="etl_svc" and .access_path=="etl_svc → pg_write_all_data" and .effective=="yes" and .privilege=="USAGE, INSERT, UPDATE, DELETE") | .database] | sort == ["billing","orders","postgres"]'
+jqok "predefined: through a group (app_ro -> pg_read_all_data) the group and its inheriting members hold SELECT, USAGE" "$CSV_A" 'any(.[]; .database=="orders" and .object_type=="predefined_role" and .grantee=="app_ro" and .access_path=="app_ro → pg_read_all_data" and .effective=="yes" and .privilege=="USAGE, SELECT") and any(.[]; .database=="orders" and .object_type=="predefined_role" and .grantee=="report_user" and .access_path=="report_user → app_ro → pg_read_all_data" and .effective=="no" and .needs_set_role=="yes")'
+if (( MAJOR_A >= 16 )); then
+    jqok "predefined, PG16: etl_svc holds app_ro without INHERIT, so pg_read_all_data is not effective for it" "$CSV_A" 'any(.[]; .database=="orders" and .object_type=="predefined_role" and .grantee=="etl_svc" and .access_path=="etl_svc → app_ro → pg_read_all_data" and .effective=="no")'
+else
+    jqok "predefined, before PG16: etl_svc has INHERIT, so pg_read_all_data is effective for it" "$CSV_A" 'any(.[]; .database=="orders" and .object_type=="predefined_role" and .grantee=="etl_svc" and .access_path=="etl_svc → app_ro → pg_read_all_data" and .effective=="yes")'
+fi
+jqok "predefined: databases that are not checked get no predefined-role rows" "$CSV_A" 'all(.[]; (.object_type=="predefined_role" and (.database=="parked" or .database=="reporting")) | not)'
+
+echo "== --role"
+run role_u --server "$SRV_A" --db orders --role app_user -o "$OUT/role_u"
+[[ $(rc role_u) == 0 ]] && ok || bad "--role app_user exits 0" "rc=$(rc role_u) $(head -c 300 "$OUT/role_u.err")"
+CSV_RU=$(newest role_u csv)
+jqok "--role: every row is the role's own (own and inherited rows, no other grantee, no PUBLIC)" "$CSV_RU" 'length > 5 and all(.[]; .grantee=="app_user")'
+jqok "--role: all levels are there (server, database, schema, object)" "$CSV_RU" '[.[].level] | unique | (index("server") != null and index("database") != null and index("schema") != null and index("object") != null)'
+jqok "--role: inherited rows with their chain" "$CSV_RU" 'any(.[]; .access_path=="app_user → app_rw → app_owner") and any(.[]; .access_path=="app_user → app_rw")'
+printed_paths role_u | grep -q 'role-app_user' && ok || bad "--role: the file names say which role" "$(printed_paths role_u | head -n1)"
+grep -q 'View: *role app_user only' "$(newest role_u txt)" && ok || bad "--role: the text report says which view it is"
+grep -q 'View: role app_user only' "$(newest role_u html)" && ok || bad "--role: the HTML report says which view it is"
+run role_up --server "$SRV_A" --db orders --role app_user --with-public -o "$OUT/role_up"
+jqok "--with-public adds the PUBLIC rows" "$(newest role_up csv)" 'any(.[]; .grantee=="PUBLIC") and all(.[]; .grantee=="app_user" or .grantee=="PUBLIC")'
+run role_none --server "$SRV_A" --db orders --role no_such_role -o "$OUT/role_none"
+[[ $(rc role_none) == 1 ]] && grep -q 'role no_such_role does not exist' "$OUT/role_none.err" && [[ ! -e "$OUT/role_none" ]] && ok || bad "an unknown role exits 1, says so, writes nothing" "rc=$(rc role_none) $(head -c 200 "$OUT/role_none.err")"
+run role_hidden --server "$SRV_A" --db orders --role rds_decoy -o "$OUT/role_hidden"
+[[ $(rc role_hidden) == 1 ]] && grep -q 'hidden by role_include / role_exclude' "$OUT/role_hidden.err" && ok || bad "a role hidden by role_exclude exits 1 with the reason" "rc=$(rc role_hidden) $(head -c 200 "$OUT/role_hidden.err")"
+run role_glob --server "$SRV_A" --db orders --role '*' -o "$OUT/role_glob"
+[[ $(rc role_glob) == 1 ]] && ok || bad "--role '*' is a role name, not a pattern (exits 1)"
+run role_pub --server "$SRV_A" --db orders --with-public -o "$OUT/role_pub"
+[[ $(rc role_pub) == 1 ]] && ok || bad "--with-public without --role exits 1"
+run role_noinh --server "$SRV_A" --db orders --role report_user -o "$OUT/role_noinh"
+jqok "--role report_user (NOINHERIT): its group privileges are not effective, SET ROLE needed" "$(newest role_noinh csv)" 'any(.[]; .access_path=="report_user → app_ro" and .effective=="no" and .needs_set_role=="yes") and all(.[]; .access_path=="report_user → app_ro" and .effective=="no" or .access_path != "report_user → app_ro")'
+
+echo "== --object"
+run obj_t --server "$SRV_A" --object orders.public.orders -o "$OUT/obj_t"
+[[ $(rc obj_t) == 0 ]] && ok || bad "--object DB.SCHEMA.OBJECT exits 0 without --db" "rc=$(rc obj_t) $(head -c 300 "$OUT/obj_t.err")"
+CSV_OT=$(newest obj_t csv)
+mapfile -t PRINTED_OT < <(printed_paths obj_t)
+[[ ${#PRINTED_OT[@]} == 3 && "${PRINTED_OT[0]}" == /* && "${PRINTED_OT[0]}" == *object-orders-public-orders* ]] && ok || bad "--object writes csv, html and txt with full paths, named after the object" "${PRINTED_OT[*]}"
+jqok "--object: only that database and no server-level rows" "$CSV_OT" 'all(.[]; .database=="orders" and .level != "server")'
+jqok "--object: the object's own rows only (no other table, no collapsed rows)" "$CSV_OT" 'all(.[]; (.level != "object") or .object=="orders")'
+jqok "--object: the owner, once" "$CSV_OT" '[.[] | select(.level=="object" and .object_type=="table" and .privilege=="OWNER")] | length == 1 and .[0].grantee=="app_owner"'
+jqok "--object: members of the owner reach it as ALL through the chain" "$CSV_OT" 'any(.[]; .level=="object" and .grantee=="app_user" and .privilege=="ALL" and .access_path=="app_user → app_rw → app_owner")'
+jqok "--object: direct grants, inherited grants and a NOINHERIT path" "$CSV_OT" 'any(.[]; .level=="object" and .grantee=="app_rw" and .access_path=="direct") and any(.[]; .level=="object" and .grantee=="app_user" and .access_path=="app_user → app_rw" and .effective=="yes") and any(.[]; .level=="object" and .grantee=="chain_a" and .effective=="no")'
+jqok "--object: the superuser and rds_superuser members, noted at database level" "$CSV_OT" 'any(.[]; .level=="database" and .grantee=="postgres" and .privilege=="ALL") and any(.[]; .level=="database" and .grantee=="dba_manideep" and .access_path=="dba_manideep → rds_superuser")'
+jqok "--object: PUBLIC is shown (CONNECT, schema USAGE, the RLS policy)" "$CSV_OT" 'any(.[]; .level=="database" and .grantee=="PUBLIC" and .privilege=="CONNECT") and any(.[]; .level=="schema" and .grantee=="PUBLIC") and any(.[]; .object_type=="rls_policy" and .grantee=="PUBLIC")'
+jqok "--object: predefined roles that reach it" "$CSV_OT" 'any(.[]; .object_type=="predefined_role" and .grantee=="etl_svc" and .object=="pg_write_all_data")'
+jqok "--object: RLS policies are noted" "$CSV_OT" 'any(.[]; .object_type=="rls_policy" and (.notes|test("policy orders_no_zero")))'
+run obj_c --server "$SRV_A" --object public.customers --db orders -o "$OUT/obj_c"
+jqok "--object: column-level grants of the table are included, with the column" "$(newest obj_c csv)" 'any(.[]; .object_type=="column" and .column=="ssn" and .grantee=="dba_manideep") and any(.[]; .object_type=="column" and .column=="name" and .grantee=="etl_svc")'
+run obj_f --server "$SRV_A" --object public.get_order --db orders -o "$OUT/obj_f"
+jqok "--object: a function is found by its name, without the argument list" "$(newest obj_f csv)" 'any(.[]; .object_type=="function" and (.object|startswith("get_order(")))  and all(.[]; .object_type != "function" or (.object|startswith("get_order(")))'
+run obj_s --server "$SRV_A" --object reporting --db orders -o "$OUT/obj_s"
+jqok "--object SCHEMA: the schema rows (and the way in), no object rows" "$(newest obj_s csv)" 'any(.[]; .level=="schema" and .schema=="reporting" and .grantee=="app_rw") and all(.[]; .level != "object")'
+run obj_q --server "$SRV_A" --object '"=odd".<i>t</i>' --db orders -o "$OUT/obj_q"
+[[ $(rc obj_q) == 0 ]] && jqok "--object: a quoted schema name and a hostile object name" "$(newest obj_q csv)" 'any(.[]; .object=="<i>t</i>" and (.schema|test("odd")) and .grantee=="app_ro")' || bad "--object with a quoted schema exits 0" "rc=$(rc obj_q) $(head -c 200 "$OUT/obj_q.err")"
+run obj_ft --server "$SRV_A" --object warehouse.billing_customers --db orders -o "$OUT/obj_ft"
+if [[ -n "$(newest obj_ft csv)" ]]; then jqok "--object: a foreign table is found (its owner and grants)" "$(newest obj_ft csv)" 'any(.[]; .object_type=="foreign_table" and .grantee=="etl_svc")'; else ok; fi
+run obj_all --server "$SRV_A" --object invoices.invoice --all-dbs -o "$OUT/obj_all"
+[[ $(rc obj_all) == 5 ]] && ok || bad "--object with --all-dbs: rows only where it exists, exit 5 for the databases not checked" "rc=$(rc obj_all) $(head -c 200 "$OUT/obj_all.err")"
+jqok "--object with --all-dbs: only the database that has the object" "$(newest obj_all csv)" 'length > 0 and all(.[]; .database=="billing")'
+run obj_r --server "$SRV_A" --object orders.public.orders --role app_user -o "$OUT/obj_r"
+jqok "--object with --role: one role's access to one object" "$(newest obj_r csv)" 'length > 3 and all(.[]; .grantee=="app_user" and .database=="orders")'
+for spec in nosuch public.nosuch_table orders.nosuch.orders nodb.public.orders pg_catalog.pg_class a.b.c.d '.x' 'x.' '"x.y'; do
+    n=obj_err_${spec//[^A-Za-z0-9]/_}
+    run "$n" --server "$SRV_A" --db orders --object "$spec" -o "$OUT/$n"
+    [[ $(rc "$n") == 1 && ! -e "$OUT/$n" && -s "$OUT/$n.err" ]] && ok || bad "--object '$spec' exits 1 with a message and writes nothing" "rc=$(rc "$n") $(head -c 200 "$OUT/$n.err")"
+done
+grep -q 'schema_exclude' "$OUT/obj_err_pg_catalog_pg_class.err" && ok || bad "an object in an excluded schema says that schema_exclude hides it"
+grep -q 'public.nosuch_table\|nosuch_table' "$OUT/obj_err_public_nosuch_table.err" && ok || bad "an unknown object is named in the message"
+run obj_nodb --server "$SRV_A" --object public.orders -o "$OUT/obj_nodb"
+[[ $(rc obj_nodb) == 1 ]] && ok || bad "--object SCHEMA.OBJECT without --db / --all-dbs exits 1"
+run obj_glob --server "$SRV_A" --db orders --object 'public.*' -o "$OUT/obj_glob"
+[[ $(rc obj_glob) == 1 ]] && ok || bad "--object public.* is a name, not a pattern (exits 1, no expansion)"
+run obj_nc --server "$SRV_A" --object parked.public.x -o "$OUT/obj_nc"
+[[ $(rc obj_nc) == 1 ]] && grep -q 'could not be checked' "$OUT/obj_nc.err" && ok || bad "an object in a database that cannot be checked exits 1 with the reason" "rc=$(rc obj_nc) $(head -c 200 "$OUT/obj_nc.err")"
 
 echo "== optional: the HTML in a real browser"
 PYPW=${PYTHON_PLAYWRIGHT:-python3}

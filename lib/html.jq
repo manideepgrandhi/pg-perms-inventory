@@ -41,7 +41,7 @@ def opt($v; $l): "<option value=\"\($v | e)\">\($l | e)</option>";
 <header>
   <div>
     <h1>PostgreSQL permissions inventory</h1>
-    <p>Generated \($b.meta.collected_at | e) &middot; \($info.generated_utc | e) &middot; \("\($b.meta.host):\($b.meta.port)" | e) &middot; \($info.version_short | e) &middot; \($info.scope_label | e) &middot; read-only transaction, statement_timeout=\($b.meta.statement_timeout | e) &middot; role include: \($info.role_include | e) &middot; role exclude: \($info.role_exclude | e) (memberships in excluded roles are still listed) &middot; schema include: \($info.schema_include | e) &middot; schema exclude: \($info.schema_exclude | e)</p>
+    <p>Generated \($b.meta.collected_at | e) &middot; \($info.generated_utc | e) &middot; \("\($b.meta.host):\($b.meta.port)" | e) &middot; \($info.version_short | e) &middot; \($info.scope_label | e)\(if $info.view_label != "" then " &middot; <strong>View: " + ($info.view_label | e) + "</strong>" else "" end) &middot; read-only transaction, statement_timeout=\($b.meta.statement_timeout | e) &middot; role include: \($info.role_include | e) &middot; role exclude: \($info.role_exclude | e) (memberships in excluded roles are still listed) &middot; schema include: \($info.schema_include | e) &middot; schema exclude: \($info.schema_exclude | e)</p>
   </div>
   <div class=\"theme\" role=\"group\" aria-label=\"Theme\">
     <button type=\"button\" data-theme-btn=\"auto\" aria-pressed=\"true\">Auto</button>

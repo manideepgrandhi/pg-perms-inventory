@@ -11,6 +11,7 @@ def who: .grantee + (if .role_can_login == "" then "" else " (" + (if .role_can_
   "PostgreSQL:  \($info.version_short)",
   "Generated:   \(.meta.collected_at) (\($info.generated_utc))",
   "Scope:       \($info.scope_label)",
+  (if $info.view_label != "" then "View:        \($info.view_label)" else empty end),
   "Session:     read-only transaction, statement_timeout=\(.meta.statement_timeout)",
   "Roles:       include \($info.role_include); exclude \($info.role_exclude)  (memberships in excluded roles are still listed)",
   "Schemas:     include \($info.schema_include); exclude \($info.schema_exclude)",
@@ -24,7 +25,7 @@ def who: .grantee + (if .role_can_login == "" then "" else " (" + (if .role_can_
         + (.roles_with_access | pad(5)) + "  " + ((if .checked then "checked" else "NOT CHECKED" end) | pad(11)) + "  " + .connect_label
         + (if .checked then "" else "  [" + .reason + "]" end)) ),
   "",
-  ( ((["(server)"] + ($dbs | map(.name))) | unique_by(.)) as $order
+  ( ($rows | map(.database) | reduce .[] as $x ([]; if index($x) then . else . + [$x] end)) as $order
     | ($order[] | . as $d
         | ($rows | map(select(.database == $d))) as $g
         | select(($g | length) > 0)

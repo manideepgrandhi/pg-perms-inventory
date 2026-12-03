@@ -35,6 +35,15 @@ GRANT billing_owner TO billing_rw;
 CREATE ROLE billing_app LOGIN PASSWORD 'x';
 GRANT billing_rw TO billing_app;
 CREATE ROLE report_owner NOLOGIN;
+-- effective access: a three-hop chain whose last hop is not inherited (chain_b is NOINHERIT, so it does not inherit chain_c;
+-- chain_a inherits chain_b), and the predefined data roles, reached directly (etl_svc) and through a group (app_ro)
+CREATE ROLE chain_c NOLOGIN;
+CREATE ROLE chain_b NOLOGIN NOINHERIT;
+CREATE ROLE chain_a LOGIN PASSWORD 'x';
+GRANT chain_c TO chain_b;
+GRANT chain_b TO chain_a;
+GRANT pg_read_all_data TO app_ro;
+GRANT pg_write_all_data TO etl_svc;
 -- PostgreSQL 16 keeps INHERIT / SET per grant: etl_svc holds app_ro without INHERIT but may SET ROLE
 \if :v16
 GRANT app_ro TO etl_svc WITH INHERIT FALSE, SET TRUE;
@@ -108,6 +117,7 @@ ALTER TABLE public.customers OWNER TO app_owner;
 ALTER TABLE public.orders OWNER TO app_owner;
 ALTER TABLE public.order_items OWNER TO app_owner;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.customers, public.orders, public.order_items TO app_rw;
+GRANT SELECT ON public.orders TO chain_c;                     -- reached by chain_a only through a hop that does not inherit
 GRANT SELECT ON public.customers, public.orders, public.order_items TO app_ro;
 GRANT SELECT, INSERT, UPDATE ON public.customers, public.orders, public.order_items TO etl_svc;
 GRANT DELETE ON public.orders TO etl_svc;                   -- etl_svc differs on one table: listed table by table
