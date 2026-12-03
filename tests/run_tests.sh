@@ -117,7 +117,9 @@ run ver --version;            [[ $(rc ver) == 0 ]] && ok || bad "--version exits
 run noargs;                   [[ $(rc noargs) == 1 ]] && ok || bad "no arguments exits 1" "rc=$(rc noargs)"
 run nodb --server "$SRV_A";   [[ $(rc nodb) == 1 ]] && ok || bad "--server without --db / --all-dbs exits 1"
 run both --server "$SRV_A" --db orders --all-dbs; [[ $(rc both) == 1 ]] && ok || bad "--db with --all-dbs exits 1"
-run pwopt --server "$SRV_A" --db orders --password x; [[ $(rc pwopt) == 1 ]] && ok || bad "a password option is refused"
+run pwopt --server "$SRV_A" --db orders --pwd x; [[ $(rc pwopt) == 1 ]] && ok || bad "--pwd (not an option of this script) is refused"
+run pwprompt_none --server "$SRV_A" --db orders --password; [[ $(rc pwprompt_none) == 1 ]] && grep -q 'no terminal' "$OUT/pwprompt_none.err" && ok || bad "--password without a value and without a terminal exits 1 with a clear message" "$(head -c 200 "$OUT/pwprompt_none.err")"
+run pwempty --server "$SRV_A" --db orders --password ""; [[ $(rc pwempty) == 1 ]] && grep -q 'empty' "$OUT/pwempty.err" && ok || bad "an empty --password value exits 1"
 run badport --server 127.0.0.1:99999 --db orders; [[ $(rc badport) == 1 ]] && ok || bad "port 99999 is refused"
 run textport --server 127.0.0.1:abc --db orders;  [[ $(rc textport) == 1 ]] && ok || bad "port abc is refused"
 run twoports --server "$SRV_A" --port "$PORT_B" --db orders; [[ $(rc twoports) == 1 ]] && ok || bad "HOST:PORT and a different --port is refused"
@@ -583,6 +585,206 @@ run e_multi --conf "$T/em9.conf" --servers-file "$T/servers_down.txt" --db order
 rm -f "$MAILCAP"/*
 run e_role --conf "$T/em9.conf" --server "$SRV_A" --db orders --role app_user -o "$OUT/e_role"
 grep -q 'role app_user' "$MAILCAP/sendmail.msg" && ok || bad "the mail says which view it carries"
+
+echo "== --password: precedence, prompt, never logged"
+BAD_PW="not-the-password-$RANDOM"
+# cli > PGPASSWORD > .pgpass: each run has the right password in exactly one place and a wrong one in the places that must lose
+PGPASSFILE=/nonexistent run pw_cli --server "$SRV_A" --db orders --password "$PW_A" -o "$OUT/pw_cli"
+[[ $(rc pw_cli) == 0 ]] && ok || bad "--password VALUE logs in (no .pgpass, no PGPASSWORD)" "rc=$(rc pw_cli) $(head -c 300 "$OUT/pw_cli.err")"
+grep -q 'auth: --password' "$OUT/pw_cli.err" && ok || bad "the log says the password came from --password"
+PGPASSFILE=/nonexistent PGPASSWORD=$BAD_PW run pw_cli_wins --server "$SRV_A" --db orders --password "$PW_A" -o "$OUT/pw_cli_wins"
+[[ $(rc pw_cli_wins) == 0 ]] && ok || bad "--password wins over PGPASSWORD" "rc=$(rc pw_cli_wins)"
+PGPASSFILE=/nonexistent PGPASSWORD=$PW_A run pw_env --server "$SRV_A" --db orders -o "$OUT/pw_env"
+[[ $(rc pw_env) == 0 ]] && grep -q 'auth: PGPASSWORD' "$OUT/pw_env.err" && ok || bad "PGPASSWORD logs in and the log says so" "rc=$(rc pw_env)"
+printf '127.0.0.1:%s:*:secaudit_ro:%s\n' "$PORT_A" "$BAD_PW" >"$T/pgpass_bad"; chmod 600 "$T/pgpass_bad"
+PGPASSFILE=$T/pgpass_bad PGPASSWORD=$PW_A run pw_env_wins --server "$SRV_A" --db orders -o "$OUT/pw_env_wins"
+[[ $(rc pw_env_wins) == 0 ]] && ok || bad "PGPASSWORD wins over a wrong .pgpass" "rc=$(rc pw_env_wins)"
+PGPASSFILE=$PGPASS PGPASSWORD=$BAD_PW run pw_env_loses --server "$SRV_A" --db orders -o "$OUT/pw_env_loses"
+[[ $(rc pw_env_loses) == 3 ]] && ok || bad "a wrong PGPASSWORD beats a right .pgpass (so the login is refused, exit 3)" "rc=$(rc pw_env_loses)"
+PGPASSFILE=$PGPASS run pw_pgpass --server "$SRV_A" --db orders -o "$OUT/pw_pgpass"
+[[ $(rc pw_pgpass) == 0 ]] && grep -q 'auth: .pgpass' "$OUT/pw_pgpass.err" && ok || bad ".pgpass alone logs in and the log says so" "rc=$(rc pw_pgpass)"
+PATH=$WORK/bin:$PATH PGPASSFILE=/nonexistent PGPASSWORD=$PW_B run pw_over_iam --conf "$T/iam.conf" --server "$SRV_B" --db orders --aws-region eu-west-1 -o "$OUT/pw_over_iam"
+[[ $(rc pw_over_iam) == 0 ]] && grep -q 'auth = iam in the settings file is not used' "$OUT/pw_over_iam.err" && ok || bad "PGPASSWORD comes before auth = iam (the token is not requested)" "rc=$(rc pw_over_iam) $(head -c 300 "$OUT/pw_over_iam.err")"
+for n in pw_cli pw_cli_wins pw_env pw_env_wins pw_pgpass; do
+    ! grep -q -e "$PW_A" -e "$BAD_PW" "$OUT/$n.out" "$OUT/$n.err" "$OUT/$n"/* && ok || bad "no password in the output or reports of $n"
+done
+# --password=VALUE form and a bash -x trace: the value is in no trace line
+PGPASSFILE=/nonexistent bash -x "$ROOT/pg_perms_inventory.sh" --server "$SRV_A" --db orders --password="$PW_A" -o "$OUT/pw_trace" >"$OUT/pw_trace.out" 2>"$OUT/pw_trace.err" </dev/null
+TRACE_RC=$?
+[[ $TRACE_RC == 0 ]] && ok || bad "--password=VALUE with bash -x still works" "$(tail -n 3 "$OUT/pw_trace.err")"
+! grep -q -e "$PW_A" "$OUT/pw_trace.err" "$OUT/pw_trace.out" && ok || bad "the password is in a bash -x trace"
+[[ $(grep -c '^+' "$OUT/pw_trace.err") -gt 50 ]] && ok || bad "the bash -x trace really was on (more than 50 trace lines)"
+PGPASSFILE=/nonexistent PATH=$WORK/bin:$PATH bash -x "$ROOT/pg_perms_inventory.sh" --conf "$T/iam.conf" --server "$SRV_B" --db orders --aws-region eu-west-1 -o "$OUT/iam_trace" >"$OUT/iam_trace.out" 2>"$OUT/iam_trace.err" </dev/null
+! grep -q -e "$PW_B" "$OUT/iam_trace.err" && ok || bad "the IAM token is in a bash -x trace"
+# the prompt, on a real terminal (pty); typing nothing is refused
+cat >"$T/pty_run.py" <<'PY'
+import os, pty, sys, select, time
+password, *cmd = sys.argv[1:]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(cmd[0], cmd)
+buf = b""; sent = False; deadline = time.time() + 60
+while time.time() < deadline:
+    r, _, _ = select.select([fd], [], [], 1)
+    if r:
+        try: d = os.read(fd, 4096)
+        except OSError: break
+        if not d: break
+        buf += d
+        if not sent and b"Password for" in buf:
+            os.write(fd, password.encode() + b"\n"); sent = True
+    else:
+        try:
+            done, status = os.waitpid(pid, os.WNOHANG)
+            if done: break
+        except ChildProcessError: break
+_, status = os.waitpid(pid, 0) if True else (0, 0)
+sys.stdout.write(buf.decode(errors="replace"))
+sys.exit(os.waitstatus_to_exitcode(status))
+PY
+PGPASSFILE=/nonexistent python3 "$T/pty_run.py" "$PW_A" "$ROOT/pg_perms_inventory.sh" --server "$SRV_A" --db orders --password -o "$OUT/pw_prompt" >"$OUT/pw_prompt.out" 2>&1
+PROMPT_RC=$?
+[[ $PROMPT_RC == 0 ]] && ok || bad "--password with no value asks on the terminal and logs in" "$(tail -n 5 "$OUT/pw_prompt.out")"
+grep -q 'Password for secaudit_ro' "$OUT/pw_prompt.out" && ok || bad "the prompt names the login"
+! grep -q -e "$PW_A" "$OUT/pw_prompt.out" && ok || bad "the typed password is not echoed"
+PGPASSFILE=/nonexistent python3 "$T/pty_run.py" "" "$ROOT/pg_perms_inventory.sh" --server "$SRV_A" --db orders --password -o "$OUT/pw_prompt0" >"$OUT/pw_prompt0.out" 2>&1
+PROMPT0_RC=$?
+[[ $PROMPT0_RC == 1 ]] && grep -q 'no password was typed' "$OUT/pw_prompt0.out" && ok || bad "an empty typed password exits 1" "$(tail -n 3 "$OUT/pw_prompt0.out")"
+run c_pw --check-conf --server "$SRV_A" --db orders --password "$PW_A"
+grep -q 'Password comes from: --password' "$OUT/c_pw.out" && ! grep -q "$PW_A" "$OUT/c_pw.out" && ok || bad "--check-conf names the password source and never shows it"
+
+echo "== mixed-case, spaced, dashed and quoted role names; a checked database with no facts"
+psql -X -q -h "$T/sock_a" -p "$PORT_A" -U postgres -d postgres -v ON_ERROR_STOP=1 <<'SQL' >"$T/case_setup.log" 2>&1 || bad "case_db setup" "$(tail -n 3 "$T/case_setup.log")"
+CREATE ROLE "MixedOwner" NOLOGIN;
+CREATE ROLE "sp ace" LOGIN;
+CREATE ROLE "da-sh" NOLOGIN;
+CREATE ROLE "qu""ote" NOLOGIN;
+CREATE ROLE "Grp Mixed" NOLOGIN;
+GRANT "Grp Mixed" TO "sp ace";
+CREATE DATABASE case_db OWNER "MixedOwner";
+SQL
+psql -X -q -h "$T/sock_a" -p "$PORT_A" -U postgres -d case_db -v ON_ERROR_STOP=1 <<'SQL' >>"$T/case_setup.log" 2>&1 || bad "case_db objects" "$(tail -n 3 "$T/case_setup.log")"
+CREATE SCHEMA "Sales Dept" AUTHORIZATION "MixedOwner";
+CREATE TABLE "Sales Dept"."Order Lines"(id int);
+ALTER TABLE "Sales Dept"."Order Lines" OWNER TO "MixedOwner";
+CREATE SCHEMA "da-sh_schema" AUTHORIZATION "da-sh";
+CREATE TABLE "da-sh_schema".items(id int);
+ALTER TABLE "da-sh_schema".items OWNER TO "da-sh";
+GRANT USAGE ON SCHEMA "Sales Dept" TO "sp ace", "da-sh", "qu""ote", "Grp Mixed";
+GRANT SELECT ON "Sales Dept"."Order Lines" TO "Grp Mixed", "qu""ote";
+ALTER DEFAULT PRIVILEGES FOR ROLE "MixedOwner" IN SCHEMA "Sales Dept" GRANT SELECT ON TABLES TO "da-sh";
+SQL
+run case --server "$SRV_A" --db case_db -o "$OUT/case"
+[[ $(rc case) == 0 ]] && ok || bad "run on the database with odd role names exits 0" "rc=$(rc case) $(head -c 300 "$OUT/case.err")"
+CSV_C=$(newest case csv)
+jqok "odd names: the mixed-case owner owns the schema" "$CSV_C" 'any(.[]; .level=="schema" and .schema=="Sales Dept" and .grantee=="MixedOwner" and .privilege=="OWNER")'
+jqok "odd names: the mixed-case owner owns the tables once (owners_once)" "$CSV_C" 'any(.[]; .level=="object" and .schema=="Sales Dept" and .grantee=="MixedOwner" and .privilege=="OWNER")'
+jqok "odd names: a role with a space has its USAGE row" "$CSV_C" 'any(.[]; .level=="schema" and .schema=="Sales Dept" and .grantee=="sp ace" and .privilege=="USAGE" and .access_path=="direct")'
+jqok "odd names: a quoted role name (qu\"ote) has SELECT on the table" "$CSV_C" 'any(.[]; .level=="object" and .object=="Order Lines" and .grantee=="qu\"ote" and .privilege=="SELECT")'
+jqok "odd names: the chain through a mixed-case group with a space is shown" "$CSV_C" 'any(.[]; .level=="object" and .object=="Order Lines" and .grantee=="sp ace" and .access_path=="sp ace → Grp Mixed")'
+jqok "odd names: a dashed owner owns its schema and objects" "$CSV_C" 'any(.[]; .level=="schema" and .schema=="da-sh_schema" and .grantee=="da-sh" and .privilege=="OWNER") and any(.[]; .level=="object" and .schema=="da-sh_schema" and .grantee=="da-sh" and .privilege=="OWNER")'
+jqok "odd names: default privileges for a dashed role, created by a mixed-case role" "$CSV_C" 'any(.[]; .level=="default" and .grantee=="da-sh" and (.notes|test("created by MixedOwner")))'
+grep -q 'database case_db: 3 schemas, 2 tables' "$OUT/case.err" && ok || bad "the log counts the schemas and tables of the database" "$(grep 'database case_db' "$OUT/case.err")"
+
+# a checked database that returns no facts (schema_include matches nothing): loud, visible in the lists, exit 0
+conf_with nomatch schema_include=zzz_matches_nothing
+run zero --conf "$T/nomatch.conf" --server "$SRV_A" --db case_db -o "$OUT/zero"
+[[ $(rc zero) == 0 ]] && ok || bad "a checked database with 0 schemas still exits 0" "rc=$(rc zero)"
+grep -q 'WARN.*case_db: checked, but 0 schemas were returned' "$OUT/zero.err" && ok || bad "a checked database with 0 schemas gives a warning" "$(head -c 300 "$OUT/zero.err")"
+grep -q 'left out by schema_include / schema_exclude: 3 schemas' "$OUT/zero.err" && ok || bad "the schemas left out by the filters are counted" "$(grep 'left out' "$OUT/zero.err")"
+grep -q 'Checked, 0 objects' "$(newest zero html)" && ok || bad "the HTML database list says: Checked, 0 objects"
+grep -q 'checked, 0 objects' "$(newest zero txt)" && grep -q '^Left out: ' "$(newest zero txt)" && ok || bad "the text database list says: checked, 0 objects, and the header says what was left out"
+jqok "no schema, default, fdw or table-like row for the empty database" "$(newest zero csv)" 'all(.[]; if .level == "object" then .object_type == "language" else (.level | IN("schema","default","fdw")) | not end)'
+# a database with objects but none of them visible is not "empty": only the real 0-objects case is flagged
+! grep -q 'Checked, 0 objects' "$(newest case html)" && ok || bad "a database with objects is not flagged as 0 objects"
+
+# the checks themselves: broken steps (a stand-in jq that breaks one step on request) must stop the run, exit 3, nothing written
+SHIM=$T/shim; mkdir -p "$SHIM"; echo '{}' >"$T/emptyobj.json"; REALJQ=$(command -v jq)
+cat >"$SHIM/jq" <<SHIMEOF
+#!/usr/bin/env bash
+# test double for jq: JQ_BREAK=merge | regex | bundle breaks that one step, otherwise it is the real jq
+case "\${JQ_BREAK:-}" in
+  merge)  if [[ "\$*" == *"[inputs] as"* ]]; then echo '{}'; exit 0; fi ;;
+  regex)  if [[ "\$*" == *glob2re* ]]; then echo '[]'; exit 0; fi ;;
+  bundle) if [[ "\$*" == *inventory.jq* ]]; then
+            new=(); i=1
+            while (( i <= \$# )); do
+              a=\${!i}; n=\$((i + 1))
+              if [[ \$a == --slurpfile && \${!n} == dbf ]]; then new+=("\$a" dbf "$T/emptyobj.json"); i=\$((i + 3)); continue; fi
+              new+=("\$a"); i=\$((i + 1))
+            done
+            exec "$REALJQ" "\${new[@]}"
+          fi ;;
+esac
+exec "$REALJQ" "\$@"
+SHIMEOF
+chmod +x "$SHIM/jq"
+JQ_BREAK=merge PATH=$SHIM:$PATH run g_merge --server "$SRV_A" --db case_db -o "$OUT/g_merge"
+[[ $(rc g_merge) == 3 ]] && grep -q 'internal check failed: the merged facts cover \[\] but the checked databases are \["case_db"\]' "$OUT/g_merge.err" && ok || bad "key mismatch guard: merged facts without the checked database stop the run (exit 3)" "rc=$(rc g_merge) $(head -c 300 "$OUT/g_merge.err")"
+[[ -z "$(ls "$OUT/g_merge" 2>/dev/null)" ]] && ok || bad "key mismatch guard: no report is written"
+JQ_BREAK=regex PATH=$SHIM:$PATH run g_regex --server "$SRV_A" --db case_db -o "$OUT/g_regex"
+[[ $(rc g_regex) == 3 ]] && grep -q 'regular expression' "$OUT/g_regex.err" && ok || bad "empty regex array guard (exit 3)" "rc=$(rc g_regex) $(head -c 300 "$OUT/g_regex.err")"
+JQ_BREAK=bundle PATH=$SHIM:$PATH run g_bundle --server "$SRV_A" --db case_db -o "$OUT/g_bundle"
+[[ $(rc g_bundle) == 3 ]] && grep -q 'built without the facts of checked database(s): case_db' "$OUT/g_bundle.err" && ok || bad "a bundle without the facts of a checked database stops the run (exit 3)" "rc=$(rc g_bundle) $(head -c 300 "$OUT/g_bundle.err")"
+conf_with noinc schema_include=","
+run c_noinc --conf "$T/noinc.conf" --check-conf;  [[ $(rc c_noinc) == 2 ]] && grep -q 'schema_include' "$OUT/c_noinc.err" && ok || bad "schema_include with no pattern exits 2" "rc=$(rc c_noinc)"
+conf_with noexc schema_exclude=" , "
+run c_noexc --conf "$T/noexc.conf" --check-conf;  [[ $(rc c_noexc) == 2 ]] && grep -q 'schema_exclude' "$OUT/c_noexc.err" && ok || bad "schema_exclude with only commas exits 2" "rc=$(rc c_noexc)"
+# the inventory never assumes a database was checked: no check result = not checked (the HTML used to say "N checked" then)
+psql -X -q -At -h "$T/sock_a" -p "$PORT_A" -U postgres -d postgres -v ON_ERROR_STOP=1 -v stmt_timeout=30s -f "$ROOT/lib/facts.sql" >"$T/facts_a.json"
+jq --argjson inc '["*"]' --argjson exc '[]' --argjson full '[]' --argjson masks '[]' --argjson scope '["case_db"]' \
+    --argjson status '{}' --argjson owners_once true --argjson collapse true --argjson names_max 25 --slurpfile dbf "$T/emptyobj.json" -L "$ROOT/lib" --arg role "" \
+    --argjson with_public false --argjson target null --arg host h --argjson port 1 --arg collected c -f "$ROOT/lib/inventory.jq" "$T/facts_a.json" >"$T/nostatus.json" 2>"$T/nostatus.err"
+jq -e '.summary.checked == 0 and .summary.not_checked == 1 and (.databases[0].reason | test("no check result"))' "$T/nostatus.json" >/dev/null 2>&1 && ok || bad "a database without a check result is NOT checked" "$(head -c 300 "$T/nostatus.err")"
+
+echo "== --debug, symbolic link, rows left out by the role filters"
+mkdir -p "$T/tmpd"
+TMPDIR=$T/tmpd PGPASSFILE=/nonexistent PGPASSWORD=$PW_A run dbg --server "$SRV_A" --db orders -u secaudit_super --debug -o "$OUT/dbg"
+[[ $(rc dbg) == 0 ]] && ok || bad "--debug run exits 0" "rc=$(rc dbg) $(head -c 300 "$OUT/dbg.err")"
+DBGDIR=""; for d in "$OUT"/dbg/debug_*; do [[ -d "$d" ]] && DBGDIR=$d; done
+[[ -d "$DBGDIR" ]] && ok || bad "--debug writes a debug folder under the output folder"
+[[ "$(stat -c %a "$DBGDIR")" == 700 ]] && ok || bad "the debug folder is mode 700" "$(stat -c %a "$DBGDIR")"
+[[ -z "$(find "$DBGDIR" -type f ! -perm 600)" ]] && ok || bad "the debug files are mode 600" "$(find "$DBGDIR" -type f ! -perm 600 | head -n2)"
+for f in README.txt versions.txt settings.txt scope.json status.json schema_inc.json schema_exc.json databases.json dbfacts.json facts_counts.json summary.json; do
+    [[ -s "$DBGDIR/$f" ]] && ok || bad "debug folder has $f"
+done
+ls "$DBGDIR"/db_1_orders.json >/dev/null 2>&1 && ok || bad "debug folder has the raw facts of the database (db_1_orders.json)"
+jq -e 'keys == ["orders"] and (.orders.schemas | length) > 0' "$DBGDIR/dbfacts.json" >/dev/null && ok || bad "debug dbfacts.json has the checked database and its schemas"
+[[ "$(cat "$DBGDIR/schema_inc.json")" == '["^.*$"]' ]] && ok || bad "debug schema_inc.json shows the include regex" "$(cat "$DBGDIR/schema_inc.json")"
+jq -e '.summary.schema_rows > 0 and .databases[0].n_schemas > 0' "$DBGDIR/summary.json" >/dev/null && ok || bad "debug summary.json has the bundle summary and the counts"
+grep -q '^psql:' "$DBGDIR/versions.txt" && grep -q '^jq:' "$DBGDIR/versions.txt" && ok || bad "debug versions.txt lists psql and jq"
+! grep -r -q -e "$PW_A" -e '-VALUE' "$DBGDIR" && ok || bad "no password or secret value anywhere in the debug folder"
+grep -q 'api_key=\*\*\*\*\*\*\*\*' "$DBGDIR/dbfacts.json" && ! grep -q 'wrapper-key' "$DBGDIR/dbfacts.json" && ok || bad "the secret option values are masked in the debug facts"
+grep -q -- "--debug: debug folder: $DBGDIR" "$OUT/dbg.err" && ok || bad "--debug prints the debug folder path"
+KEPT=$(sed -n 's/.*--debug: temporary folder kept: \([^ ]*\) .*/\1/p' "$OUT/dbg.err")
+[[ -n "$KEPT" && -d "$KEPT" ]] && ok || bad "--debug keeps the temporary folder and prints its path" "$KEPT"
+! grep -r -q -e "$PW_A" -e '-VALUE' "$KEPT" && ok || bad "no password or secret value in the kept temporary folder"
+[[ -f "$DBGDIR.tar.gz" ]] && ok || bad "--debug writes a .tar.gz of the debug folder"
+rm -rf -- "$KEPT"
+TMPDIR=$T/tmpd PGPASSFILE=$PGPASS run nodbg --server "$SRV_A" --db orders -o "$OUT/nodbg"
+[[ -z "$(ls "$T/tmpd")" ]] && ok || bad "without --debug the temporary folder is removed" "$(ls "$T/tmpd")"
+[[ -z "$(ls -d "$OUT"/nodbg/debug_* 2>/dev/null)" ]] && ok || bad "without --debug no debug folder is written"
+# a failing run keeps its temporary folder too
+JQ_BREAK=merge PATH=$SHIM:$PATH TMPDIR=$T/tmpd run dbg_fail --server "$SRV_A" --db case_db --debug -o "$OUT/dbg_fail"
+KEPT2=$(sed -n 's/.*--debug: temporary folder kept: \([^ ]*\) .*/\1/p' "$OUT/dbg_fail.err")
+[[ $(rc dbg_fail) == 3 && -d "$KEPT2" ]] && ok || bad "a run stopped by a check keeps its temporary folder with --debug" "rc=$(rc dbg_fail)"
+ls "$OUT"/dbg_fail/debug_*/dbfacts.json >/dev/null 2>&1 && ok || bad "a run stopped by a check still wrote the debug folder"
+rm -rf -- "$KEPT2"
+# started through a symbolic link, from another folder: lib/ and the settings file are found next to the real script
+mkdir -p "$T/linkdir"; ln -sf "$ROOT/pg_perms_inventory.sh" "$T/linkdir/inv"
+( cd "$T/linkdir" && "./inv" --server "$SRV_A" --db orders -o "$OUT/symlink" >"$OUT/symlink.out" 2>"$OUT/symlink.err" </dev/null; echo $? >"$OUT/symlink.rc" )
+[[ $(rc symlink) == 0 ]] && ok || bad "the script started through a symbolic link works" "rc=$(rc symlink) $(head -c 300 "$OUT/symlink.err")"
+# lib/ missing: a clear message at once
+mkdir -p "$T/nolib"; cp "$ROOT/pg_perms_inventory.sh" "$ROOT/pg_perms_inventory.conf" "$T/nolib/"
+( cd "$T/nolib" && ./pg_perms_inventory.sh --server "$SRV_A" --db orders >"$OUT/nolib.out" 2>"$OUT/nolib.err" </dev/null; echo $? >"$OUT/nolib.rc" )
+[[ $(rc nolib) == 1 ]] && grep -q 'cannot find the lib folder' "$OUT/nolib.err" && ok || bad "a missing lib folder exits 1 with a clear message" "rc=$(rc nolib)"
+# rows left out by the role filters are counted
+grep -q 'left out by role_include / role_exclude: [1-9][0-9]* rows' "$OUT/a.err" && ok || bad "the log says how many rows role_exclude left out" "$(grep 'left out' "$OUT/a.err")"
+grep -q '^Left out: .*rows left out by role_include / role_exclude' "$TXT_A" && ok || bad "the text report header says how many rows role_exclude left out"
+grep -q 'rows left out by role_include / role_exclude' "$HTML_A" && ok || bad "the HTML says how many rows role_exclude left out"
+conf_with allroles role_exclude=
+run allroles --conf "$T/allroles.conf" --server "$SRV_A" --db orders -o "$OUT/allroles"
+! grep -q 'left out by role_include' "$OUT/allroles.err" && ok || bad "no 'left out' line when role_exclude is empty"
 
 echo "== optional: the HTML in a real browser"
 PYPW=${PYTHON_PLAYWRIGHT:-python3}

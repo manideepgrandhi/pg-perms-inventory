@@ -13,11 +13,16 @@ def opt($v; $l): "<option value=\"\($v | e)\">\($l | e)</option>";
 | (["server", "database", "schema", "object", "default", "fdw"] as $lorder | ($rows | map(.level) | unique) | sort_by(. as $l | ($lorder | index($l)) // 9)) as $levels
 | ($rows | map(.database) | reduce .[] as $x ([]; if index($x) then . else . + [$x] end)) as $dbnames
 | (($b.databases | map(select(.checked | not) | .name)) | join(", ")) as $nc_names
+| ([ (if ($s.hidden_by_roles // 0) > 0 then "\($s.hidden_by_roles) rows left out by role_include / role_exclude" else empty end),
+     (if ($s.hidden_schemas // 0) > 0 then "\($s.hidden_schemas) schemas left out by schema_include / schema_exclude" else empty end),
+     (if ($s.empty_databases // 0) > 0 then "\($s.empty_databases) checked database(s) returned 0 objects" else empty end) ] | join("; ")) as $filters
 | ($b.databases | map(
     "<tr class=\"dbpick\" data-pick=\"\(.name | e)\" tabindex=\"0\"><td>\(.name | e)</td><td>\(.owner | e)</td><td class=\"wrap\">\(.connect_label | e)</td><td>"
     + (if .checked then (.roles_with_access | e) else ((.roles_with_access | tostring) + " (from the privileges only)" | e) end)
     + "</td><td>"
-    + (if .checked then "<span class=\"pill yes\">Checked</span>"
+    + (if .checked then
+         (if .n_objects == 0 then "<span class=\"pill set\">Checked, 0 objects</span><div class=\"s\">\("\(.n_schemas) schemas listed" + (if (.n_hidden_schemas // 0) > 0 then ", \(.n_hidden_schemas) hidden by schema_include / schema_exclude" else "" end) + "; no tables, views, sequences, functions or types" | e)</div>"
+          else "<span class=\"pill yes\">Checked</span>" end)
        else "<span class=\"pill set\">Not checked</span><div class=\"s\">\(.reason | e)</div>" end)
     + "</td></tr>") | join("")) as $dbrows
 | ($rows | map(
@@ -82,7 +87,7 @@ def opt($v; $l): "<option value=\"\($v | e)\">\($l | e)</option>";
     + card($s.needs_set_role; "Need SET ROLE"; "held through a membership, not effective until SET ROLE"; "c-warn")
     + card($s.not_checked; "Not checked"; (if $s.not_checked > 0 then $nc_names else "every database could be checked" end); (if $s.not_checked > 0 then "c-warn" else "c-info" end))
   )</div>
-  <p class=\"hint\">Each row is one privilege set for one grantee on one object through one access path (direct, a group chain, or PUBLIC). Privileges held through a membership are marked <strong>Effective = no</strong> and <strong>Needs SET ROLE = yes</strong> when the role does not inherit them. A role with the same privileges on every table (view, sequence, ...) of a schema has one row, \"all tables (N)\", with the names in the notes. Role-setting and foreign-data option values that match mask_patterns, and user-mapping passwords, are masked. A database marked Not checked could not be connected to by the audit login; its owner and CONNECT privileges still come from the server-wide list.</p>
+\(if $filters != "" then "  <p class=\"hint\">Left out or empty: \($filters | e). Settings role_include, role_exclude, schema_include and schema_exclude decide this; run with --debug to see the raw data.</p>\n" else "" end)  <p class=\"hint\">Each row is one privilege set for one grantee on one object through one access path (direct, a group chain, or PUBLIC). Privileges held through a membership are marked <strong>Effective = no</strong> and <strong>Needs SET ROLE = yes</strong> when the role does not inherit them. A role with the same privileges on every table (view, sequence, ...) of a schema has one row, \"all tables (N)\", with the names in the notes. Role-setting and foreign-data option values that match mask_patterns, and user-mapping passwords, are masked. A database marked Not checked could not be connected to by the audit login; its owner and CONNECT privileges still come from the server-wide list.</p>
 
   <div class=\"toolbar\">
     <label for=\"f-role\">Role</label>

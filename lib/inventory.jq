@@ -190,12 +190,12 @@ include "common";
     [$x.relations[], $x.functions[], $x.types[], $x.foreign_tables[]] | group_by([.schema, .owner])[]
     | . as $g | $g[0].schema as $sch | $g[0].owner as $own | length as $n
     | ($g | group_by(.kind) | map(. as $k | ($k | counted($k[0].kind))) | join(", ")) as $what
-    | "all objects owned by \($own) (\($n))" as $label
+    | "all objects owned by \($own) (\($n))" as $lbl
     | ( if visible($own) then
-          row($d.name; "object"; "owned_objects"; $sch; $label; $own; "OWNER"; ""; ""; "direct"; "yes"; "no";
+          row($d.name; "object"; "owned_objects"; $sch; $lbl; $own; "OWNER"; ""; ""; "direct"; "yes"; "no";
               nj($nc; "owns \($what) in \($sch); implicit full access to them, not repeated on each object"))
         else empty end ),
-      ( if ($full | index($own)) == null then owner_member_rows($d.name; "object"; "owned_objects"; $sch; $label; $own; "owner of these objects"; $nc) else empty end );
+      ( if ($full | index($own)) == null then owner_member_rows($d.name; "object"; "owned_objects"; $sch; $lbl; $own; "owner of these objects"; $nc) else empty end );
 
   def policy_note: njs(["policy \(.policy) (\(if .permissive then "permissive" else "restrictive" end))",
                         (if .using then "USING (\(.using))" else "" end), (if .check then "WITH CHECK (\(.check))" else "" end),
@@ -278,13 +278,22 @@ include "common";
     else . end;
 
   [ $f.databases[] | select(.name as $n | $order[$n] != null) ] as $dbs
-| ($dbs | map(. as $d | ($status[$d.name] // {checked: true, reason: ""}) as $st | db_entry($d; $st))) as $dblist
 | ($dbf[0] // {}) as $dbfacts
+# a database without a recorded check result is NOT checked: never assume it was
+| {checked: false, reason: "no check result was recorded for this database (internal error)"} as $nostatus
+# what the facts of a checked database hold: shown in the database list ("checked, 0 objects") and in the summary
+| def facts_counts($d):
+    $dbfacts[$d.name] as $x
+    | if $x == null then {}
+      else {n_schemas: ($x.schemas | length), n_tables: ($x.relations | length), n_objects: (($x.relations | length) + ($x.functions | length) + ($x.types | length)),
+            n_defaults: ($x.default_acls | length), n_fdw: (($x.fdws | length) + ($x.fservers | length) + ($x.foreign_tables | length)),
+            n_hidden_schemas: (($x.hidden_schemas // []) | length)} end;
+  ($dbs | map(. as $d | ($status[$d.name] // $nostatus) as $st | db_entry($d; $st) + facts_counts($d))) as $dblist
 | ([ $dbs[] | select($dbfacts[.name] != null) | . as $d | $dbfacts[$d.name] as $x
       | [$x.relations[], $x.functions[], $x.types[], $x.languages[]] | group_by([.schema, .kind])[]
       | {key: "\($d.name)\u0001\(.[0].schema)\u0001\(.[0].kind)", value: length}] | from_entries) as $counts
 | ( [server_rows]
-    + [ $dbs[] | . as $d | ($status[$d.name] // {checked: true, reason: ""}) as $st
+    + [ $dbs[] | . as $d | ($status[$d.name] // $nostatus) as $st
         | (if $st.checked then "" else "NOT CHECKED: \($st.reason)" end) as $nc
         | db_rows($d; $nc) ]
     + [ $dbs[] | select($dbfacts[.name] != null) | . as $d | $dbfacts[$d.name] as $x
@@ -347,4 +356,6 @@ include "common";
              fdw_rows: ($rows | map(select(.level == "fdw")) | length),
              needs_set_role: ($rows | map(select(.needs_set_role == "yes")) | length),
              databases: ($dblist | length), checked: ($dblist | map(select(.checked)) | length),
-             not_checked: ($dblist | map(select(.checked | not)) | length)}}
+             not_checked: ($dblist | map(select(.checked | not)) | length),
+             empty_databases: ($dblist | map(select(.checked and .n_objects == 0)) | length),
+             hidden_schemas: ($dblist | map(.n_hidden_schemas // 0) | add // 0), hidden_by_roles: 0}}
