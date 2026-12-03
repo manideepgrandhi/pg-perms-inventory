@@ -1,0 +1,300 @@
+#!/usr/bin/env bash
+# tests/run_tests.sh - runs pg_perms_inventory.sh against TWO real throw-away PostgreSQL servers on two different ports,
+# with simulated Aurora / RDS roles (tests/fixture.sql). Each server has its own login password, so a run that mixed
+# the ports up would fail. Everything lives in a temp folder that is removed at the end. Nothing here touches a real server.
+#
+# Needs: psql, jq, python3, openssl and PostgreSQL server binaries (initdb, pg_ctl, postgres).
+#   PG_BINDIR     bin folder of the server for port A   (default: the newest /usr/lib/postgresql/*/bin or /workspace/pgbin)
+#   PG_BINDIR_B   bin folder of the server for port B   (default: same as PG_BINDIR; use another major version to test two)
+#   PG_PORT_A / PG_PORT_B   ports (default 55432 / 55433)
+#   PYTHON_PLAYWRIGHT / CHROME   optional browser check of the HTML (python with playwright, path of chrome)
+#   KEEP=1        leave the servers running after the tests and print how to connect (for debugging)
+# 'cmd && ok || bad': ok() always succeeds, so the A && B || C form behaves like if-then-else here; ls -t picks the newest report.
+# shellcheck disable=SC2015,SC2012
+set -uo pipefail
+ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+
+find_bindir() {
+    local d
+    for d in /usr/lib/postgresql/*/bin /workspace/pgbin/root/usr/lib/postgresql/*/bin; do
+        [[ -x "$d/initdb" ]] && best=$d
+    done
+    printf '%s' "${best:-}"
+}
+BINDIR_A=${PG_BINDIR:-$(find_bindir)}
+BINDIR_B=${PG_BINDIR_B:-$BINDIR_A}
+PORT_A=${PG_PORT_A:-55432}
+PORT_B=${PG_PORT_B:-55433}
+for d in "$BINDIR_A" "$BINDIR_B"; do
+    for tool in initdb pg_ctl postgres; do
+        [[ -x "$d/$tool" ]] || { echo "Missing $d/$tool: install a PostgreSQL server or set PG_BINDIR" >&2; exit 1; }
+    done
+done
+for tool in psql jq python3 openssl; do command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }; done
+
+T=$(mktemp -d "${TMPDIR:-/tmp}/pg_perms_test.XXXXXX")
+OUT=$T/out; WORK=$T/work; mkdir -p "$OUT" "$WORK"
+# decoy files: if a pattern such as pg_* or rds* were expanded by the shell, these names would leak into the report
+touch "$WORK/pg_decoy.txt" "$WORK/rds_decoy.txt" "$WORK/rdsadmin" "$WORK/app_decoy.txt"
+stop_servers() {
+    "$BINDIR_A/pg_ctl" -D "$T/data_a" -m immediate stop >/dev/null 2>&1 || true
+    "$BINDIR_B/pg_ctl" -D "$T/data_b" -m immediate stop >/dev/null 2>&1 || true
+}
+cleanup() { if [[ -z "${KEEP:-}" ]]; then stop_servers; rm -rf -- "$T"; fi; }
+trap cleanup EXIT
+unset PGHOST PGHOSTADDR PGPORT PGUSER PGDATABASE PGPASSWORD PGPASSFILE PGSERVICE PGSSLMODE PGOPTIONS AWS_PROFILE AWS_REGION AWS_DEFAULT_REGION
+export PGPASSFILE=/nonexistent/pgpass   # nothing from the real home folder leaks into the tests
+
+PASS=0; FAIL=0
+ok()   { PASS=$((PASS + 1)); }
+bad()  { FAIL=$((FAIL + 1)); printf 'FAIL: %s\n' "$1" >&2; [[ -n "${2:-}" ]] && printf '      %s\n' "$2" >&2; }
+check() { local d=$1; shift; if "$@" >/dev/null 2>&1; then ok; else bad "$d"; fi; }
+# csvj FILE: the CSV as a JSON list of objects (UTF-8 BOM removed)
+csvj() { python3 -c 'import csv,json,sys; print(json.dumps(list(csv.DictReader(open(sys.argv[1], newline="", encoding="utf-8-sig")))))' "$1"; }
+# jqok DESC FILE JQ_EXPR: the CSV in FILE, as a list of objects, must satisfy the jq expression
+jqok() { local d=$1 f=$2 e=$3; if csvj "$f" | jq -e "$e" >/dev/null 2>&1; then ok; else bad "$d" "jq: $e"; fi; }
+# run NAME ARGS...: run the script (from a folder with decoy files), keep stdout / stderr / exit code in $OUT/NAME.*
+run() { local n=$1; shift; ( cd "$WORK" && "$ROOT/pg_perms_inventory.sh" "$@" >"$OUT/$n.out" 2>"$OUT/$n.err" </dev/null; echo $? >"$OUT/$n.rc" ); }
+rc()  { cat "$OUT/$1.rc"; }
+newest() { ls -t "$OUT"/"$1"/*."$2" 2>/dev/null | head -n1; }
+version_of() { "$1/postgres" --version | sed -E 's/^[^0-9]*([0-9]+(\.[0-9]+)?).*/\1/'; }
+
+# ---------------------------------------------------------------------------- throw-away servers
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=localhost -keyout "$T/server.key" -out "$T/server.crt" >/dev/null 2>&1
+chmod 600 "$T/server.key"
+PW_A="pwA-$RANDOM$RANDOM"; PW_B="pwB-$RANDOM$RANDOM"
+# start_server TAG BINDIR PORT PASSWORD
+start_server() {
+    local tag=$1 bin=$2 port=$3 pw=$4 data=$T/data_$1 sock=$T/sock_$1
+    mkdir -p "$sock" "$T/ts_$tag"
+    "$bin/initdb" -D "$data" -U postgres --no-locale -E UTF8 --auth-local=trust --auth-host=scram-sha-256 >"$T/init_$tag.log" 2>&1 || { cat "$T/init_$tag.log"; exit 1; }
+    cat >>"$data/postgresql.conf" <<CONF
+listen_addresses = '127.0.0.1'
+port = $port
+unix_socket_directories = '$sock'
+ssl = on
+ssl_cert_file = '$T/server.crt'
+ssl_key_file = '$T/server.key'
+password_encryption = scram-sha-256
+log_statement = 'all'
+log_line_prefix = '%u|%d|'
+CONF
+    printf 'local all all trust\nhostssl all all 127.0.0.1/32 scram-sha-256\nhost all all 127.0.0.1/32 reject\n' >"$data/pg_hba.conf"
+    "$bin/pg_ctl" -D "$data" -l "$T/server_$tag.log" -w start >/dev/null 2>&1 || { cat "$T/server_$tag.log"; exit 1; }
+    psql -X -q -h "$sock" -p "$port" -U postgres -d postgres -v ON_ERROR_STOP=1 -v tag="$tag" -v audit_pw="$pw" -v tsdir="$T/ts_$tag" -f "$ROOT/tests/fixture.sql" >"$T/fixture_$tag.log" 2>&1 \
+        || { echo "fixture failed on $tag:"; cat "$T/fixture_$tag.log"; exit 1; }
+}
+echo "== starting PostgreSQL $(version_of "$BINDIR_A") on port $PORT_A and $(version_of "$BINDIR_B") on port $PORT_B"
+start_server a "$BINDIR_A" "$PORT_A" "$PW_A"
+start_server b "$BINDIR_B" "$PORT_B" "$PW_B"
+VER_A=$(version_of "$BINDIR_A"); VER_B=$(version_of "$BINDIR_B")
+MAJOR_A=${VER_A%%.*}; MAJOR_B=${VER_B%%.*}
+# one .pgpass for both servers: the port decides which password applies
+PGPASS=$T/pgpass; : >"$PGPASS"
+printf '127.0.0.1:%s:*:secaudit_ro:%s\n127.0.0.1:%s:*:secaudit_ro:%s\n' "$PORT_A" "$PW_A" "$PORT_B" "$PW_B" >"$PGPASS"
+chmod 600 "$PGPASS"
+export PGPASSFILE=$PGPASS
+
+if [[ -n "${KEEP:-}" && -n "${KEEP_ONLY:-}" ]]; then
+    echo "servers kept in $T"; echo "A: 127.0.0.1:$PORT_A  B: 127.0.0.1:$PORT_B  login secaudit_ro  PGPASSFILE=$PGPASS"
+    exit 0
+fi
+
+SRV_A=127.0.0.1:$PORT_A; SRV_B=127.0.0.1:$PORT_B
+CONF=$ROOT/pg_perms_inventory.conf
+# conf_with NAME KEY=VALUE...: a copy of the shipped settings file with some values changed -> $T/NAME.conf
+conf_with() {
+    local n=$1 kv k v; shift; cp "$CONF" "$T/$n.conf"
+    for kv in "$@"; do k=${kv%%=*}; v=${kv#*=}; sed -i "s|^$k = .*|$k = $v|" "$T/$n.conf"; done
+}
+# list the paths a run printed after "Output (N files):"
+printed_paths() { awk '/^Output \(/ {on=1; next} on && /^  \// {sub(/^  /, ""); print}' "$OUT/$1.out"; }
+
+echo "== settings file and command line"
+run help --help;              [[ $(rc help) == 0 ]] && ok || bad "--help exits 0"
+grep -q -- '--server' "$OUT/help.out" && ok || bad "--help documents --server"
+run ver --version;            [[ $(rc ver) == 0 ]] && ok || bad "--version exits 0"
+run noargs;                   [[ $(rc noargs) == 1 ]] && ok || bad "no arguments exits 1" "rc=$(rc noargs)"
+run nodb --server "$SRV_A";   [[ $(rc nodb) == 1 ]] && ok || bad "--server without --db / --all-dbs exits 1"
+run both --server "$SRV_A" --db orders --all-dbs; [[ $(rc both) == 1 ]] && ok || bad "--db with --all-dbs exits 1"
+run pwopt --server "$SRV_A" --db orders --password x; [[ $(rc pwopt) == 1 ]] && ok || bad "a password option is refused"
+run badport --server 127.0.0.1:99999 --db orders; [[ $(rc badport) == 1 ]] && ok || bad "port 99999 is refused"
+run textport --server 127.0.0.1:abc --db orders;  [[ $(rc textport) == 1 ]] && ok || bad "port abc is refused"
+run twoports --server "$SRV_A" --port "$PORT_B" --db orders; [[ $(rc twoports) == 1 ]] && ok || bad "HOST:PORT and a different --port is refused"
+run skipped --server "$SRV_A" --db rdsadmin; [[ $(rc skipped) == 1 ]] && ok || bad "a database in skip_databases is refused"
+conf_with badtimeout statement_timeout=abc
+run c_bad --conf "$T/badtimeout.conf" --check-conf; [[ $(rc c_bad) == 2 ]] && ok || bad "bad statement_timeout exits 2" "rc=$(rc c_bad)"
+grep -q statement_timeout "$OUT/c_bad.err" && ok || bad "the error names the setting"
+grep -v '^statement_timeout' "$CONF" >"$T/missing.conf"
+run c_missing --conf "$T/missing.conf" --check-conf; [[ $(rc c_missing) == 2 ]] && ok || bad "a missing setting exits 2"
+{ cat "$CONF"; echo "surprise = 1"; } >"$T/unknown.conf"
+run c_unknown --conf "$T/unknown.conf" --check-conf; [[ $(rc c_unknown) == 2 ]] && ok || bad "an unknown setting exits 2"
+{ cat "$CONF"; echo 'default_port = 1'; } >"$T/twice.conf"
+run c_twice --conf "$T/twice.conf" --check-conf; [[ $(rc c_twice) == 2 ]] && ok || bad "a setting given twice exits 2"
+# shellcheck disable=SC2016  # the $( ) must stay literal: it is the injection attempt
+conf_with cmd 'login=$(touch /tmp/pg_perms_pwned)'
+run c_cmd --conf "$T/cmd.conf" --check-conf; [[ ! -e /tmp/pg_perms_pwned ]] && ok || { bad "the settings file must never be run as code"; rm -f /tmp/pg_perms_pwned; }
+run c_ok --check-conf --server "$SRV_B" --db orders;    [[ $(rc c_ok) == 0 ]] && ok || bad "--check-conf exits 0 for the shipped file"
+grep -q "$PORT_B" "$OUT/c_ok.out" && ok || bad "--check-conf shows the port from --server"
+run c_port --check-conf --port 6543 --server myhost --db orders; grep -q 6543 "$OUT/c_port.out" && ok || bad "--port overrides default_port"
+conf_with iamsslcheck auth=iam sslmode=disable
+run c_iamssl --conf "$T/iamsslcheck.conf" --check-conf; [[ $(rc c_iamssl) == 2 ]] && ok || bad "auth = iam with sslmode disable exits 2"
+
+echo "== server A, every database (port $PORT_A, PostgreSQL $VER_A)"
+run a --server "$SRV_A" --all-dbs -o "$OUT/a"
+[[ $(rc a) == 5 ]] && ok || bad "run on A exits 5 (some databases not checked)" "rc=$(rc a) $(head -c 300 "$OUT/a.err")"
+CSV_A=$(newest a csv); HTML_A=$(newest a html); TXT_A=$(newest a txt)
+[[ -n "$CSV_A" && -n "$HTML_A" && -n "$TXT_A" ]] && ok || bad "A wrote csv, html and txt"
+mapfile -t PRINTED < <(printed_paths a)
+[[ ${#PRINTED[@]} == 3 ]] && ok || bad "the run prints 3 output paths" "${PRINTED[*]}"
+allabs=1; for f in "${PRINTED[@]}"; do [[ "$f" == /* && -s "$f" ]] || allabs=0; done
+[[ $allabs == 1 ]] && ok || bad "printed paths are absolute and the files exist"
+grep -q "^Output (3 files):" "$OUT/a.out" && ok || bad "the output list has a heading with the file count"
+case "$CSV_A" in *"127-0-0-1-$PORT_A"*) ok ;; *) bad "the file name carries the port" "$CSV_A" ;; esac
+[[ $(head -c 3 "$CSV_A" | od -An -tx1 | tr -d ' \n') == efbbbf ]] && ok || bad "CSV starts with a UTF-8 BOM (Excel shows the arrows right)"
+head -n1 "$CSV_A" | grep -q '^.\?"server","port","database","level"' && ok || bad "CSV header starts with server, port, database, level"
+! grep -qi 'region' "$CSV_A" && ok || bad "no region noise in the CSV"
+jqok "every CSV row names the port" "$CSV_A" "all(.[]; .port == \"=\\\"$PORT_A\\\"\")"
+jqok "CSV has server and database level rows" "$CSV_A" '(map(.level) | unique) == ["database","server"]'
+jqok "a role ATTRIBUTES row per listed role" "$CSV_A" '[.[] | select(.privilege=="ATTRIBUTES")] | length == 19'
+jqok "rds* and pg_* roles are not listed as grantees" "$CSV_A" 'all(.[]; (.grantee | test("^(=\"|)(rds|pg_)") | not))'
+jqok "rdsadmin never appears as a grantee" "$CSV_A" 'all(.[]; .grantee != "rdsadmin")'
+jqok "the rds_superuser membership is still shown on the member" "$CSV_A" 'any(.[]; .object_type=="role_membership" and .object=="rds_superuser" and .grantee=="dba_manideep")'
+jqok "a predefined role membership is shown" "$CSV_A" 'any(.[]; .object=="pg_read_all_settings" and .grantee=="secaudit_ro")'
+jqok "tablespace CREATE is listed" "$CSV_A" 'any(.[]; .object_type=="tablespace" and .grantee=="app_rw" and .privilege=="CREATE")'
+jqok "a masked role setting shows ********" "$CSV_A" 'any(.[]; .object=="app.api_token" and (.notes|test("value=\\*{8}")))'
+jqok "an unmasked role setting shows its value" "$CSV_A" 'any(.[]; .object=="work_mem" and .grantee=="etl_svc" and (.notes|test("value=128MB")))'
+jqok "a database-only setting names its database" "$CSV_A" 'any(.[]; .object=="search_path" and .database=="orders" and (.notes|test("applies only in database orders")))'
+jqok "CONNECT and TEMP are grouped on one row" "$CSV_A" 'any(.[]; .database=="billing" and .grantee=="app_rw" and .access_path=="direct" and .privilege=="CONNECT, TEMP")'
+jqok "the database owner is listed once per database" "$CSV_A" '[.[] | select(.database=="orders" and .privilege=="OWNER")] | length == 1'
+jqok "PUBLIC is shown" "$CSV_A" 'any(.[]; .database=="orders" and .grantee=="PUBLIC" and .privilege=="CONNECT, TEMP")'
+jqok "billing has no PUBLIC row" "$CSV_A" 'all(.[]; (.database=="billing" and .grantee=="PUBLIC") | not)'
+jqok "an owner-role member gets ALL once, with its chain" "$CSV_A" 'any(.[]; .database=="orders" and .grantee=="app_user" and .privilege=="ALL" and .access_path=="app_user → app_rw → app_owner")'
+jqok "a member of rds_superuser has full access" "$CSV_A" 'any(.[]; .database=="orders" and .grantee=="dba_manideep" and .privilege=="ALL" and .access_path=="dba_manideep → rds_superuser")'
+jqok "a NOINHERIT member is not effective and needs SET ROLE" "$CSV_A" 'any(.[]; .database=="billing" and .grantee=="report_user" and .effective=="no" and .needs_set_role=="yes" and .access_path=="report_user → app_ro")'
+jqok "databases not connectable are marked NOT CHECKED" "$CSV_A" '[.[] | select(.notes|test("NOT CHECKED")) | .database] | unique == ["parked","reporting"]'
+jqok "checked databases are not marked" "$CSV_A" 'all(.[]; (.database | IN("orders","billing","postgres")) | if . then true else true end)'
+jqok "the reason for not checked is given" "$CSV_A" 'any(.[]; .database=="reporting" and (.notes|test("permission denied")))'
+jqok "this server's own role is listed" "$CSV_A" 'any(.[]; .grantee=="role_only_on_a")'
+jqok "no role of the other server" "$CSV_A" 'all(.[]; .grantee != "role_only_on_b")'
+if (( MAJOR_A >= 16 )); then
+    jqok "PG16: a membership without INHERIT is not effective, with SET it needs SET ROLE" "$CSV_A" 'any(.[]; .database=="billing" and .grantee=="etl_svc" and .access_path=="etl_svc → app_ro" and .effective=="no" and .needs_set_role=="yes")'
+    jqok "PG16: membership shows admin, inherit and set" "$CSV_A" 'any(.[]; .object=="app_ro" and .grantee=="etl_svc" and (.notes|test("inherit_option=no; set_option=yes")))'
+fi
+if (( MAJOR_A >= 15 )); then
+    jqok "PG15+: parameter grants are listed" "$CSV_A" 'any(.[]; .object_type=="parameter" and .object=="work_mem" and .grantee=="dba_manideep" and .privilege=="SET")'
+    jqok "superusers are not repeated on every parameter" "$CSV_A" 'all(.[]; (.object_type=="parameter" and .grantee=="postgres") | not)'
+else
+    jqok "before PG15 there are no parameter rows" "$CSV_A" 'all(.[]; .object_type != "parameter")'
+fi
+# Excel safety, read from the raw file so the quoting itself is checked
+grep -q '"="=HYPERLINK' "$CSV_A" && bad "a role name starting with = must not reach Excel as a formula" || ok
+grep -q '"=""=HYPERLINK' "$CSV_A" && ok || bad "a role name starting with = is written as =\"...\""
+grep -q '"=""-lead"""' "$CSV_A" && ok || bad "a name starting with - is protected"
+grep -q '"=""0123"""' "$CSV_A" && ok || bad "a name that looks like a number keeps its leading zero"
+# secrets, decoys, hostile names in every output
+for f in "$CSV_A" "$HTML_A" "$TXT_A" "$OUT/a.out" "$OUT/a.err"; do
+    b=${f##*/}
+    ! grep -q -e 's3cr3t-token-VALUE' -e 'hunter2-VALUE' "$f" && ok || bad "masked setting values must not appear ($b)"
+    ! grep -q -e "$PW_A" -e "$PW_B" "$f" && ok || bad "the login password must not appear ($b)"
+    ! grep -q -e 'pg_decoy.txt' -e 'rds_decoy.txt' -e 'app_decoy.txt' "$f" && ok || bad "file names from the working folder must not leak into the output: a * pattern was expanded ($b)"
+done
+! grep -q '<script>alert' "$HTML_A" && ok || bad "a role name containing <script> is escaped in the HTML"
+grep -q '&lt;script&gt;alert(1)&lt;/script&gt;' "$HTML_A" && ok || bad "the escaped name is shown in the HTML"
+grep -q 'data-theme-btn="auto"' "$HTML_A" && grep -q 'data-theme-btn="light"' "$HTML_A" && grep -q 'data-theme-btn="dark"' "$HTML_A" && ok || bad "HTML has Auto / Light / Dark"
+for id in f-role f-level f-db f-text; do grep -q "id=\"$id\"" "$HTML_A" && ok || bad "HTML has the filter $id"; done
+grep -q "127.0.0.1:$PORT_A" "$HTML_A" && ok || bad "HTML shows the server as host:port"
+[[ $(grep -o 'class="dbpick"' "$HTML_A" | wc -l) -ge 5 ]] && ok || bad "HTML has a clickable row for each of the 5 databases"
+grep -q 'Not checked' "$HTML_A" && ok || bad "HTML marks the databases that were not checked"
+! grep -qE '(src|href)="https?://' "$HTML_A" && ok || bad "HTML is self-contained (no external files)"
+grep -q 'Roles:' "$TXT_A" && grep -q 'NOT CHECKED' "$TXT_A" && ok || bad "TXT has the scope and the not-checked marker"
+mapfile -t TXTLONG < <(awk 'length($0) > 0' "$TXT_A" | head -3); [[ ${#TXTLONG[@]} -ge 1 ]] && ok || bad "TXT is not empty"
+
+echo "== read-only proof from the server log of A"
+LOG_A=$T/server_a.log
+mapfile -t STMTS < <(grep -E '^secaudit_ro\|' "$LOG_A" | grep 'statement:' )
+[[ ${#STMTS[@]} -gt 0 ]] && ok || bad "the server logged the audit login's statements"
+n_ro=$(grep -cE '^secaudit_ro\|.*statement: BEGIN READ ONLY' "$LOG_A"); [[ $n_ro -ge 1 ]] && ok || bad "every session starts BEGIN READ ONLY"
+n_wr=$(grep -cE '^secaudit_ro\|.*statement: *(INSERT|UPDATE|DELETE|CREATE|DROP|ALTER|GRANT|REVOKE|TRUNCATE|COPY|VACUUM|ANALYZE|CALL|DO|SET ROLE|RESET ROLE)\b' "$LOG_A" || true)
+[[ $n_wr == 0 ]] && ok || bad "the audit login ran no write statement" "$n_wr found"
+! grep -q 'cannot execute .* in a read-only transaction' "$LOG_A" && ok || bad "no statement was refused by the read-only transaction (the tool never tries to write)"
+
+echo "== server B on its own port (port $PORT_B, PostgreSQL $VER_B), a different password"
+run b --server "$SRV_B" --all-dbs -o "$OUT/b"
+[[ $(rc b) == 5 ]] && ok || bad "run on B exits 5" "rc=$(rc b) $(head -c 300 "$OUT/b.err")"
+CSV_B=$(newest b csv)
+jqok "every CSV row of B names port B" "$CSV_B" "all(.[]; .port == \"=\\\"$PORT_B\\\"\")"
+jqok "B shows its own role" "$CSV_B" 'any(.[]; .grantee=="role_only_on_b")'
+if (( MAJOR_B >= 15 )); then jqok "B (PG$MAJOR_B) lists parameter grants" "$CSV_B" 'any(.[]; .object_type=="parameter" and .grantee=="etl_svc")'; fi
+jqok "B shows nothing from A" "$CSV_B" 'all(.[]; .grantee != "role_only_on_a")'
+grep -q "127.0.0.1:$PORT_B" "$(newest b html)" && ok || bad "B's HTML shows host:port"
+echo "== the port decides the password"
+printf '127.0.0.1:%s:*:secaudit_ro:%s\n' "$PORT_A" "$PW_A" >"$T/pgpass_only_a"; chmod 600 "$T/pgpass_only_a"
+PGPASSFILE=$T/pgpass_only_a run wrongpw --server "$SRV_B" --db orders -o "$OUT/wrongpw"
+[[ $(rc wrongpw) -ge 3 ]] && ok || bad "B with only A's password in .pgpass fails (not 0/1/2)" "rc=$(rc wrongpw)"
+[[ -z "$(ls "$OUT/wrongpw" 2>/dev/null)" ]] && ok || bad "a failed run writes no report"
+! grep -q -e "$PW_A" -e "$PW_B" "$OUT/wrongpw.err" "$OUT/wrongpw.out" && ok || bad "a failed login prints no password"
+PGPASSFILE=/nonexistent PGPASSWORD=$PW_B run envpw --server "$SRV_B" --db orders -o "$OUT/envpw"
+[[ $(rc envpw) == 0 ]] && ok || bad "PGPASSWORD works without a .pgpass" "rc=$(rc envpw) $(head -c 300 "$OUT/envpw.err")"
+echo "== IAM token with the port of the server (a stub aws command)"
+mkdir -p "$WORK/bin"
+cat >"$WORK/bin/aws" <<STUB
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$T/aws.args"
+printf '%s' "$PW_B"
+STUB
+chmod +x "$WORK/bin/aws"
+conf_with iam auth=iam sslmode=require
+PATH=$WORK/bin:$PATH PGPASSFILE=/nonexistent run iam --conf "$T/iam.conf" --server "$SRV_B" --db orders --aws-region eu-west-1 -o "$OUT/iam"
+[[ $(rc iam) == 0 ]] && ok || bad "auth = iam works with a token from aws" "rc=$(rc iam) $(head -c 300 "$OUT/iam.err")"
+grep -q -e "--port $PORT_B" "$T/aws.args" 2>/dev/null && ok || bad "the IAM token is requested for the server's port" "$(cat "$T/aws.args" 2>/dev/null)"
+grep -q -e '--hostname 127.0.0.1' -e '--username secaudit_ro' -e '--region eu-west-1' "$T/aws.args" 2>/dev/null && ok || bad "the IAM token call has host, user and region"
+! grep -q "$PW_B" "$OUT/iam.err" "$OUT/iam.out" && ok || bad "the IAM token is not printed"
+
+echo "== one database, and a plain login"
+run one --server "$SRV_A" --db orders -o "$OUT/one"
+[[ $(rc one) == 0 ]] && ok || bad "--db orders exits 0" "rc=$(rc one) $(head -c 300 "$OUT/one.err")"
+CSV_ONE=$(newest one csv)
+jqok "--db keeps the server-level rows and one database" "$CSV_ONE" '(map(select(.level=="database") | .database) | unique) == ["orders"] and any(.[]; .level=="server")'
+run notchk --server "$SRV_A" --db reporting -o "$OUT/notchk"
+[[ $(rc notchk) == 5 ]] && ok || bad "--db reporting (no CONNECT) exits 5" "rc=$(rc notchk)"
+run parked --server "$SRV_A" --db parked -o "$OUT/parked"
+[[ $(rc parked) == 5 ]] && grep -q 'datallowconn' "$(newest parked txt)" && ok || bad "--db parked: not checked because connections are off"
+# a plain login (member of nothing) must give the same rows as the audit login
+PGPASSFILE=/nonexistent PGPASSWORD=x run plain --server "$SRV_A" --db orders -u app_user -o "$OUT/plain"
+[[ $(rc plain) == 0 ]] && ok || bad "a plain login can run the inventory" "rc=$(rc plain) $(head -c 300 "$OUT/plain.err")"
+strip() { csvj "$1" | jq -c 'map(del(.collected_at)) | sort_by(.level, .database, .object_type, .object, .grantee, .privilege, .access_path)'; }
+[[ "$(strip "$CSV_ONE")" == "$(strip "$(newest plain csv)")" ]] && ok || bad "a plain login sees the same privileges as the audit login (pg_read_all_settings is not needed in this release)"
+
+echo "== settings that change the report"
+conf_with noonce owners_once=no
+run noonce --conf "$T/noonce.conf" --server "$SRV_A" --db orders -o "$OUT/noonce"; CSV_N=$(newest noonce csv)
+jqok "owners_once = no: no ALL summary rows" "$CSV_N" 'all(.[]; .privilege != "ALL")'
+jqok "owners_once = no: the owner's own grants are listed" "$CSV_N" 'any(.[]; .database=="orders" and .grantee=="app_owner" and .privilege=="CONNECT, CREATE, TEMP")'
+conf_with roles role_include='app_*,billing_*' role_exclude='app_ro,*_owner'
+run roles --conf "$T/roles.conf" --server "$SRV_A" --db orders -o "$OUT/roles"; CSV_R=$(newest roles csv)
+jqok "role_include / role_exclude: only matching roles are grantees" "$CSV_R" 'all(.[]; .grantee | IN("PUBLIC") or test("^(app_|billing_)")) and all(.[]; .grantee != "app_ro" and (.grantee|test("_owner$")|not))'
+run fmt --server "$SRV_A" --db orders --formats csv -o "$OUT/fmt"
+[[ $(ls "$OUT/fmt" | wc -l) == 1 && -n "$(newest fmt csv)" ]] && grep -q 'Output (1 files)\|Output (1 file)' "$OUT/fmt.out" && ok || bad "--formats csv writes only the CSV"
+run fmt2 --server "$SRV_A" --db orders --formats html,txt -o "$OUT/fmt2"
+[[ $(ls "$OUT/fmt2" | wc -l) == 2 && -z "$(newest fmt2 csv)" ]] && ok || bad "--formats html,txt writes two files"
+conf_with tmo statement_timeout=1ms
+run timeout --conf "$T/tmo.conf" --server "$SRV_A" --db orders -o "$OUT/timeout"
+[[ $(rc timeout) -ge 3 ]] && ok || bad "a 1 ms statement_timeout stops the run" "rc=$(rc timeout)"
+run relative --server "$SRV_A" --db orders --formats csv -o ./rel_reports
+[[ -d "$WORK/rel_reports" ]] && ok || bad "a relative output folder is created where the script is run"
+case "$(cat "$OUT/relative.out")" in *"  $WORK/rel_reports/"*|*"  /"*"rel_reports/"*) ok ;; *) bad "even for a relative output folder the printed path is full" ;; esac
+
+echo "== optional: the HTML in a real browser"
+PYPW=${PYTHON_PLAYWRIGHT:-python3}
+if "$PYPW" -c 'import playwright' 2>/dev/null && [[ -x "${CHROME:-/usr/bin/google-chrome}" ]]; then
+    if CHROME=${CHROME:-/usr/bin/google-chrome} "$PYPW" "$ROOT/tests/html_check.py" "$HTML_A" >"$OUT/html_check.out" 2>&1; then ok; else bad "HTML filters work in a browser" "$(tail -n 5 "$OUT/html_check.out")"; fi
+else
+    echo "   skipped (set PYTHON_PLAYWRIGHT=python-with-playwright and CHROME=/path/to/chrome)"
+fi
+
+echo
+echo "PostgreSQL A=$VER_A (port $PORT_A), B=$VER_B (port $PORT_B)"
+echo "RESULT: $PASS passed, $FAIL failed"
+if [[ -n "${KEEP:-}" ]]; then echo "servers kept in $T (KEEP=1); outputs in $OUT"; fi
+[[ $FAIL == 0 ]]

@@ -1,0 +1,42 @@
+# lib/txt.jq - the inventory as an aligned plain-text report (run with jq -r; --argjson info is built by the script).
+def pad($n): tostring | . as $s | if ($s | length) >= $n then $s else $s + (" " * ($n - ($s | length))) end;
+def maxlen(f): (map(f | tostring | length) | max // 0);
+def who: .grantee + (if .role_can_login == "" then "" else " (" + (if .role_can_login == "yes" then "login" else "group" end) + ")" end);
+
+.databases as $dbs
+| .rows as $rows
+| "PostgreSQL permissions inventory",
+  "Server:      \(.meta.host):\(.meta.port)",
+  "PostgreSQL:  \($info.version_short)",
+  "Generated:   \(.meta.collected_at) (\($info.generated_utc))",
+  "Scope:       \($info.scope_label)",
+  "Session:     read-only transaction, statement_timeout=\(.meta.statement_timeout)",
+  "Roles:       include \($info.role_include); exclude \($info.role_exclude)  (memberships in excluded roles are still listed)",
+  "Schemas:     include \($info.schema_include); exclude \($info.schema_exclude)",
+  "Totals:      \(.summary.rows) rows; \(.summary.roles) roles (\(.summary.logins) logins, \(.summary.groups) groups); \(.summary.needs_set_role) need SET ROLE; \(.summary.checked) of \(.summary.databases) databases checked",
+  "",
+  "Databases",
+  ( ($dbs | maxlen(.name)) as $wn
+    | ($dbs | maxlen(.owner)) as $wo
+    | ("  " + ("DATABASE" | pad([$wn, 8] | max)) + "  " + ("OWNER" | pad([$wo, 5] | max)) + "  ROLES  STATUS       WHO CAN CONNECT"),
+      ($dbs[] | "  " + (.name | pad([$wn, 8] | max)) + "  " + (.owner | pad([$wo, 5] | max)) + "  "
+        + (.roles_with_access | pad(5)) + "  " + ((if .checked then "checked" else "NOT CHECKED" end) | pad(11)) + "  " + .connect_label
+        + (if .checked then "" else "  [" + .reason + "]" end)) ),
+  "",
+  ( ((["(server)"] + ($dbs | map(.name))) | unique_by(.)) as $order
+    | ($order[] | . as $d
+        | ($rows | map(select(.database == $d))) as $g
+        | select(($g | length) > 0)
+        | ($g | maxlen(.object_type)) as $wt
+        | ($g | maxlen(.object)) as $wob
+        | ($g | map(who | length) | max) as $wg
+        | ($g | maxlen(.privilege)) as $wp
+        | ($g | maxlen(.access_path)) as $wa
+        | ("== \($d)  (\($g | length) rows) ==",
+           ($g[] | "  " + (.object_type | pad($wt)) + "  " + (.object | pad($wob)) + "  " + (who | pad($wg)) + "  "
+              + (.privilege | pad($wp)) + "  " + (.access_path | pad($wa))
+              + (if .effective == "no" then "  [not effective]" else "" end)
+              + (if .needs_set_role == "yes" then "  [needs SET ROLE]" else "" end)
+              + (if .grantable == "yes" then "  [grantable]" else "" end)
+              + (if .notes == "" then "" else "  -- " + .notes end)),
+           "")) )

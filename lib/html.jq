@@ -1,0 +1,99 @@
+# lib/html.jq - the inventory as one self-contained HTML page (run with jq -r).
+# Named arguments: $info (header facts built by the script), $css and $js (lib/report.css, lib/report.js as text).
+def e: tostring | @html;
+def pill($v): if $v == "yes" then "<span class=\"pill yes\">yes</span>" else "<span class=\"pill no\">no</span>" end;
+def setpill($v): if $v == "yes" then "<span class=\"pill set\">yes</span>" else "<span class=\"pill no\">no</span>" end;
+def card($v; $l; $s; $cls): "<div class=\"card \($cls)\"><div class=\"v\">\($v | e)</div><div class=\"l\">\($l | e)</div><div class=\"s\">\($s | e)</div></div>";
+def opt($v; $l): "<option value=\"\($v | e)\">\($l | e)</option>";
+
+. as $b
+| $b.summary as $s
+| $b.rows as $rows
+| ($rows | map(select(.grantee != "") | .grantee) | unique) as $roles
+| ($rows | map(.level) | unique) as $levels
+| ($b.databases | map(.name)) as $dbnames
+| (($b.databases | map(select(.checked | not) | .name)) | join(", ")) as $nc_names
+| ($b.databases | map(
+    "<tr class=\"dbpick\" data-pick=\"\(.name | e)\" tabindex=\"0\"><td>\(.name | e)</td><td>\(.owner | e)</td><td class=\"wrap\">\(.connect_label | e)</td><td>"
+    + (if .checked then (.roles_with_access | e) else ((.roles_with_access | tostring) + " (from the privileges only)" | e) end)
+    + "</td><td>"
+    + (if .checked then "<span class=\"pill yes\">Checked</span>"
+       else "<span class=\"pill set\">Not checked</span><div class=\"s\">\(.reason | e)</div>" end)
+    + "</td></tr>") | join("")) as $dbrows
+| ($rows | map(
+    . as $r
+    | "<tr data-role=\"\($r.grantee | e)\" data-level=\"\($r.level | e)\" data-db=\"\($r.database | e)\" data-text=\"\([$r.database, $r.level, $r.object_type, $r.schema, $r.object, $r.column, $r.grantee, $r.privilege, $r.access_path, $r.notes, $r.granted_by, (if $r.needs_set_role == "yes" then "needs set role" else "" end), (if $r.effective == "no" then "not effective" else "" end)] | join(" ") | ascii_downcase | e)\">"
+    + "<td>\($r.database | e)</td><td>\($r.level | e)</td><td>\($r.object_type | e)</td><td>\($r.schema | e)</td><td class=\"wrap\">\($r.object | e)</td><td>\($r.column | e)</td>"
+    + "<td>\($r.grantee | e)</td><td>\($r.role_can_login | e)</td><td class=\"wrap\">\($r.privilege | e)</td><td>\($r.grantable | e)</td><td>\($r.granted_by | e)</td>"
+    + "<td class=\"wrap\">\($r.access_path | e)</td><td>\(pill($r.effective))</td><td>\(setpill($r.needs_set_role))</td><td class=\"notes\">\($r.notes | e)</td></tr>")
+  | join("\n")) as $body
+| "<!DOCTYPE html>
+<html lang=\"en\" data-theme=\"auto\">
+<head>
+<meta charset=\"utf-8\">
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
+<title>\("PostgreSQL permissions inventory - \($b.meta.host):\($b.meta.port) - \($b.meta.collected_at)" | e)</title>
+<style>
+\($css)
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>PostgreSQL permissions inventory</h1>
+    <p>Generated \($b.meta.collected_at | e) &middot; \($info.generated_utc | e) &middot; \("\($b.meta.host):\($b.meta.port)" | e) &middot; \($info.version_short | e) &middot; \($info.scope_label | e) &middot; read-only transaction, statement_timeout=\($b.meta.statement_timeout | e) &middot; role include: \($info.role_include | e) &middot; role exclude: \($info.role_exclude | e) (memberships in excluded roles are still listed) &middot; schema include: \($info.schema_include | e) &middot; schema exclude: \($info.schema_exclude | e)</p>
+  </div>
+  <div class=\"theme\" role=\"group\" aria-label=\"Theme\">
+    <button type=\"button\" data-theme-btn=\"auto\" aria-pressed=\"true\">Auto</button>
+    <button type=\"button\" data-theme-btn=\"light\" aria-pressed=\"false\">Light</button>
+    <button type=\"button\" data-theme-btn=\"dark\" aria-pressed=\"false\">Dark</button>
+  </div>
+</header>
+<main>
+  <h2 id=\"databases\">Databases <span class=\"count\">\($s.databases)</span></h2>
+  <p class=\"desc\">Click a database to filter the privilege table (click again to clear). Owners, superusers and members of full-access roles are listed once per database, not on every object. PUBLIC grants are always shown.</p>
+  <div class=\"twrap\">
+    <table class=\"dblist\">
+      <thead><tr><th>Database</th><th>Owner</th><th>Who can CONNECT</th><th>Roles with access</th><th>Status</th></tr></thead>
+      <tbody>\($dbrows)</tbody>
+    </table>
+  </div>
+
+  <div class=\"cards\" style=\"margin-top:14px\">\(
+    card($s.databases; "Databases"; "\($s.checked) checked, \($s.not_checked) not checked"; "c-tot")
+    + card($s.roles; "Roles"; "\($s.logins) logins, \($s.groups) group roles"; "c-tot")
+    + card($s.rows; "Privilege rows"; "grouped by role, object and access path"; "c-tot")
+    + card($s.server_rows; "Server"; "attributes, memberships, settings, tablespaces, parameters"; "c-info")
+    + card($s.database_rows; "Database"; "owner, CONNECT / CREATE / TEMP, full access"; "c-info")
+    + card($s.needs_set_role; "Need SET ROLE"; "held through a membership, not effective until SET ROLE"; "c-warn")
+    + card($s.not_checked; "Not checked"; (if $s.not_checked > 0 then $nc_names else "every database could be checked" end); (if $s.not_checked > 0 then "c-warn" else "c-info" end))
+  )</div>
+  <p class=\"hint\">Each row is one privilege set for one grantee on one object through one access path (direct, a group chain, or PUBLIC). Privileges held through a membership are marked <strong>Effective = no</strong> and <strong>Needs SET ROLE = yes</strong> when the role does not inherit them. Role-setting values that match mask_patterns are masked. A database marked Not checked could not be connected to by the audit login; its owner and CONNECT privileges still come from the server-wide list.</p>
+
+  <div class=\"toolbar\">
+    <label for=\"f-role\">Role</label>
+    <select id=\"f-role\" aria-label=\"Filter by role\"><option value=\"\">All roles</option>\($roles | map(opt(.; .)) | join(""))</select>
+    <label for=\"f-level\">Level</label>
+    <select id=\"f-level\" aria-label=\"Filter by level\"><option value=\"\">All levels</option>\($levels | map(opt(.; .)) | join(""))</select>
+    <label for=\"f-db\">Database</label>
+    <select id=\"f-db\" aria-label=\"Filter by database\"><option value=\"\">All databases</option>\(opt("(server)"; "(server)"))\($dbnames | map(opt(.; .)) | join(""))</select>
+    <label for=\"f-text\">Text</label>
+    <input type=\"search\" id=\"f-text\" placeholder=\"Search privilege, object, path…\" aria-label=\"Filter by text\">
+    <span id=\"shown\"></span>
+  </div>
+
+  <h2 id=\"inventory\">All privileges <span class=\"count\" id=\"inv-count\">\($rows | length) rows</span></h2>
+  <div class=\"twrap\">
+    <table>
+      <thead><tr><th>Database</th><th>Level</th><th>Object type</th><th>Schema</th><th>Object</th><th>Column</th><th>Grantee</th><th>Login</th><th>Privilege</th><th>Grantable</th><th>Granted by</th><th>Access path</th><th>Effective</th><th>Needs SET ROLE</th><th>Notes</th></tr></thead>
+      <tbody>
+\($body)
+      </tbody>
+    </table>
+  </div>
+</main>
+<script>
+\($js)
+</script>
+</body>
+</html>"
