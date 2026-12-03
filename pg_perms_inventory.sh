@@ -37,7 +37,7 @@
 set -uo pipefail
 set -f   # no file name expansion anywhere: patterns such as pg_* and rds* always stay literal
 
-SCRIPT_VERSION="0.1.0"
+SCRIPT_VERSION="1.0.0"
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 LIBDIR="$SCRIPT_DIR/lib"
 umask 077
@@ -444,7 +444,7 @@ run_server() {
         echo '{}' >"$TMP/dbfacts.json"
     fi
     local nc; nc=$(jq -r '[to_entries[] | select(.value.checked | not) | "\(.key) (\(.value.reason))"] | join("; ")' <<<"$status")
-    log_info "databases: $(jq -r --argjson s "$status" '[.[] | select($s[.].checked)] | "\(length) checked (\(join(", ")))"' <<<"$scope_json"); not checked: ${nc:-none}"
+    log_info "databases: $(jq -r --argjson s "$status" '[.[] | select($s[.].checked)] | "\(length) checked" + (if length > 0 then " (\(join(", ")))" else "" end)' <<<"$scope_json"); not checked: ${nc:-none}"
 
     # ---- build the rows
     local collected utc stamp owners_once=false collapse=false
