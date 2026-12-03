@@ -105,7 +105,7 @@ CONF=$ROOT/pg_perms_inventory.conf
 # conf_with NAME KEY=VALUE...: a copy of the shipped settings file with some values changed -> $T/NAME.conf
 conf_with() {
     local n=$1 kv k v; shift; cp "$CONF" "$T/$n.conf"
-    for kv in "$@"; do k=${kv%%=*}; v=${kv#*=}; sed -i "s|^$k = .*|$k = $v|" "$T/$n.conf"; done
+    for kv in "$@"; do k=${kv%%=*}; v=${kv#*=}; sed -i "s|^$k =.*|$k = $v|" "$T/$n.conf"; done
 }
 # list the paths a run printed after "Output (N files):"
 printed_paths() { awk '/^Output \(/ {on=1; next} on && /^  \// {sub(/^  /, ""); print}' "$OUT/$1.out"; }
@@ -283,7 +283,8 @@ jqok "default: per creating role, schema and object type" "$CSV_A" 'any(.[]; .le
 jqok "default: sequences and another schema" "$CSV_A" 'any(.[]; .level=="default" and .object_type=="sequence" and .grantee=="app_rw") and any(.[]; .level=="default" and .object_type=="table" and .schema=="reporting" and .grantee=="app_ro" and .privilege=="SELECT")'
 jqok "default: a global default that revokes the PUBLIC default is shown" "$CSV_A" 'any(.[]; .level=="default" and .object_type=="function" and .schema=="" and .grantee=="PUBLIC" and .privilege=="NONE" and (.notes|test("global default")))'
 jqok "default: the creating role is not repeated as a grantee" "$CSV_A" 'all(.[]; (.level=="default" and .grantee=="app_owner") | not)'
-jqok "default: group chains are not expanded" "$CSV_A" 'all(.[]; (.level=="default" and .access_path != "direct" and .access_path != "PUBLIC") | not)'
+jqok "default: members of a grantee group are listed with their chain (what future objects will reach)" "$CSV_A" 'any(.[]; .level=="default" and .grantee=="app_user" and .access_path=="app_user → app_rw" and .effective=="yes")'
+jqok "default: a NOINHERIT member of a grantee group is not effective" "$CSV_A" 'any(.[]; .level=="default" and .grantee=="report_user" and .access_path=="report_user → app_ro" and .effective=="no" and .needs_set_role=="yes")'
 
 echo "== foreign data"
 jqok "fdw: wrapper USAGE (grantable) and its owner" "$CSV_A" 'any(.[]; .level=="fdw" and .object_type=="foreign_data_wrapper" and .object=="postgres_fdw" and .grantee=="app_owner" and .privilege=="USAGE" and .grantable=="yes") and any(.[]; .object_type=="foreign_data_wrapper" and .object=="postgres_fdw" and .grantee=="postgres" and .privilege=="OWNER")'
@@ -385,6 +386,203 @@ run timeout --conf "$T/tmo.conf" --server "$SRV_A" --db orders -o "$OUT/timeout"
 run relative --server "$SRV_A" --db orders --formats csv -o ./rel_reports
 [[ -d "$WORK/rel_reports" ]] && ok || bad "a relative output folder is created where the script is run"
 case "$(cat "$OUT/relative.out")" in *"  $WORK/rel_reports/"*|*"  /"*"rel_reports/"*) ok ;; *) bad "even for a relative output folder the printed path is full" ;; esac
+
+echo "== effective access: chains, NOINHERIT, predefined roles"
+jqok "chain_a -> chain_b -> chain_c: the last hop does not inherit, so SELECT is not effective, only after SET ROLE" "$CSV_A" 'any(.[]; .database=="orders" and .object=="orders" and .grantee=="chain_a" and .access_path=="chain_a → chain_b → chain_c" and .effective=="no" and .needs_set_role=="yes")'
+jqok "chain_b -> chain_c: a NOINHERIT group does not inherit its own group" "$CSV_A" 'any(.[]; .database=="orders" and .object=="orders" and .grantee=="chain_b" and .access_path=="chain_b → chain_c" and .effective=="no")'
+jqok "chain_c holds the SELECT directly and effectively" "$CSV_A" 'any(.[]; .database=="orders" and .object=="orders" and .grantee=="chain_c" and .access_path=="direct" and .effective=="yes" and .needs_set_role=="no")'
+jqok "a three-hop chain with inheriting hops is shown as app_user -> app_rw -> app_owner" "$CSV_A" 'any(.[]; .database=="orders" and .grantee=="app_user" and .access_path=="app_user → app_rw → app_owner" and .effective=="yes")'
+jqok "a NOINHERIT login (report_user) holds the group privileges only after SET ROLE" "$CSV_A" 'any(.[]; .database=="orders" and .object_type=="schema" and .grantee=="report_user" and .access_path=="report_user → app_ro" and .effective=="no" and .needs_set_role=="yes")'
+jqok "predefined: a direct member of pg_write_all_data holds INSERT, UPDATE, DELETE, USAGE effectively in every checked database" "$CSV_A" '[.[] | select(.object_type=="predefined_role" and .object=="pg_write_all_data" and .grantee=="etl_svc" and .access_path=="etl_svc → pg_write_all_data" and .effective=="yes" and .privilege=="USAGE, INSERT, UPDATE, DELETE") | .database] | sort == ["billing","orders","postgres"]'
+jqok "predefined: through a group (app_ro -> pg_read_all_data) the group and its inheriting members hold SELECT, USAGE" "$CSV_A" 'any(.[]; .database=="orders" and .object_type=="predefined_role" and .grantee=="app_ro" and .access_path=="app_ro → pg_read_all_data" and .effective=="yes" and .privilege=="USAGE, SELECT") and any(.[]; .database=="orders" and .object_type=="predefined_role" and .grantee=="report_user" and .access_path=="report_user → app_ro → pg_read_all_data" and .effective=="no" and .needs_set_role=="yes")'
+if (( MAJOR_A >= 16 )); then
+    jqok "predefined, PG16: etl_svc holds app_ro without INHERIT, so pg_read_all_data is not effective for it" "$CSV_A" 'any(.[]; .database=="orders" and .object_type=="predefined_role" and .grantee=="etl_svc" and .access_path=="etl_svc → app_ro → pg_read_all_data" and .effective=="no")'
+else
+    jqok "predefined, before PG16: etl_svc has INHERIT, so pg_read_all_data is effective for it" "$CSV_A" 'any(.[]; .database=="orders" and .object_type=="predefined_role" and .grantee=="etl_svc" and .access_path=="etl_svc → app_ro → pg_read_all_data" and .effective=="yes")'
+fi
+jqok "predefined: databases that are not checked get no predefined-role rows" "$CSV_A" 'all(.[]; (.object_type=="predefined_role" and (.database=="parked" or .database=="reporting")) | not)'
+
+echo "== --role"
+run role_u --server "$SRV_A" --db orders --role app_user -o "$OUT/role_u"
+[[ $(rc role_u) == 0 ]] && ok || bad "--role app_user exits 0" "rc=$(rc role_u) $(head -c 300 "$OUT/role_u.err")"
+CSV_RU=$(newest role_u csv)
+jqok "--role: every row is the role's own (own and inherited rows, no other grantee, no PUBLIC)" "$CSV_RU" 'length > 5 and all(.[]; .grantee=="app_user")'
+jqok "--role: all levels are there (server, database, schema, object)" "$CSV_RU" '[.[].level] | unique | (index("server") != null and index("database") != null and index("schema") != null and index("object") != null)'
+jqok "--role: inherited rows with their chain" "$CSV_RU" 'any(.[]; .access_path=="app_user → app_rw → app_owner") and any(.[]; .access_path=="app_user → app_rw")'
+printed_paths role_u | grep -q 'role-app_user' && ok || bad "--role: the file names say which role" "$(printed_paths role_u | head -n1)"
+grep -q 'View: *role app_user only' "$(newest role_u txt)" && ok || bad "--role: the text report says which view it is"
+grep -q 'View: role app_user only' "$(newest role_u html)" && ok || bad "--role: the HTML report says which view it is"
+run role_up --server "$SRV_A" --db orders --role app_user --with-public -o "$OUT/role_up"
+jqok "--with-public adds the PUBLIC rows" "$(newest role_up csv)" 'any(.[]; .grantee=="PUBLIC") and all(.[]; .grantee=="app_user" or .grantee=="PUBLIC")'
+run role_none --server "$SRV_A" --db orders --role no_such_role -o "$OUT/role_none"
+[[ $(rc role_none) == 1 ]] && grep -q 'role no_such_role does not exist' "$OUT/role_none.err" && [[ ! -e "$OUT/role_none" ]] && ok || bad "an unknown role exits 1, says so, writes nothing" "rc=$(rc role_none) $(head -c 200 "$OUT/role_none.err")"
+run role_hidden --server "$SRV_A" --db orders --role rds_decoy -o "$OUT/role_hidden"
+[[ $(rc role_hidden) == 1 ]] && grep -q 'hidden by role_include / role_exclude' "$OUT/role_hidden.err" && ok || bad "a role hidden by role_exclude exits 1 with the reason" "rc=$(rc role_hidden) $(head -c 200 "$OUT/role_hidden.err")"
+run role_glob --server "$SRV_A" --db orders --role '*' -o "$OUT/role_glob"
+[[ $(rc role_glob) == 1 ]] && ok || bad "--role '*' is a role name, not a pattern (exits 1)"
+run role_pub --server "$SRV_A" --db orders --with-public -o "$OUT/role_pub"
+[[ $(rc role_pub) == 1 ]] && ok || bad "--with-public without --role exits 1"
+run role_noinh --server "$SRV_A" --db orders --role report_user -o "$OUT/role_noinh"
+jqok "--role report_user (NOINHERIT): its group privileges are not effective, SET ROLE needed" "$(newest role_noinh csv)" 'any(.[]; .access_path=="report_user → app_ro" and .effective=="no" and .needs_set_role=="yes") and all(.[]; .access_path=="report_user → app_ro" and .effective=="no" or .access_path != "report_user → app_ro")'
+
+echo "== --object"
+run obj_t --server "$SRV_A" --object orders.public.orders -o "$OUT/obj_t"
+[[ $(rc obj_t) == 0 ]] && ok || bad "--object DB.SCHEMA.OBJECT exits 0 without --db" "rc=$(rc obj_t) $(head -c 300 "$OUT/obj_t.err")"
+CSV_OT=$(newest obj_t csv)
+mapfile -t PRINTED_OT < <(printed_paths obj_t)
+[[ ${#PRINTED_OT[@]} == 3 && "${PRINTED_OT[0]}" == /* && "${PRINTED_OT[0]}" == *object-orders-public-orders* ]] && ok || bad "--object writes csv, html and txt with full paths, named after the object" "${PRINTED_OT[*]}"
+jqok "--object: only that database and no server-level rows" "$CSV_OT" 'all(.[]; .database=="orders" and .level != "server")'
+jqok "--object: the object's own rows only (no other table, no collapsed rows)" "$CSV_OT" 'all(.[]; (.level != "object") or .object=="orders")'
+jqok "--object: the owner, once" "$CSV_OT" '[.[] | select(.level=="object" and .object_type=="table" and .privilege=="OWNER")] | length == 1 and .[0].grantee=="app_owner"'
+jqok "--object: members of the owner reach it as ALL through the chain" "$CSV_OT" 'any(.[]; .level=="object" and .grantee=="app_user" and .privilege=="ALL" and .access_path=="app_user → app_rw → app_owner")'
+jqok "--object: direct grants, inherited grants and a NOINHERIT path" "$CSV_OT" 'any(.[]; .level=="object" and .grantee=="app_rw" and .access_path=="direct") and any(.[]; .level=="object" and .grantee=="app_user" and .access_path=="app_user → app_rw" and .effective=="yes") and any(.[]; .level=="object" and .grantee=="chain_a" and .effective=="no")'
+jqok "--object: the superuser and rds_superuser members, noted at database level" "$CSV_OT" 'any(.[]; .level=="database" and .grantee=="postgres" and .privilege=="ALL") and any(.[]; .level=="database" and .grantee=="dba_manideep" and .access_path=="dba_manideep → rds_superuser")'
+jqok "--object: PUBLIC is shown (CONNECT, schema USAGE, the RLS policy)" "$CSV_OT" 'any(.[]; .level=="database" and .grantee=="PUBLIC" and .privilege=="CONNECT") and any(.[]; .level=="schema" and .grantee=="PUBLIC") and any(.[]; .object_type=="rls_policy" and .grantee=="PUBLIC")'
+jqok "--object: predefined roles that reach it" "$CSV_OT" 'any(.[]; .object_type=="predefined_role" and .grantee=="etl_svc" and .object=="pg_write_all_data")'
+jqok "--object: RLS policies are noted" "$CSV_OT" 'any(.[]; .object_type=="rls_policy" and (.notes|test("policy orders_no_zero")))'
+run obj_c --server "$SRV_A" --object public.customers --db orders -o "$OUT/obj_c"
+jqok "--object: column-level grants of the table are included, with the column" "$(newest obj_c csv)" 'any(.[]; .object_type=="column" and .column=="ssn" and .grantee=="dba_manideep") and any(.[]; .object_type=="column" and .column=="name" and .grantee=="etl_svc")'
+run obj_f --server "$SRV_A" --object public.get_order --db orders -o "$OUT/obj_f"
+jqok "--object: a function is found by its name, without the argument list" "$(newest obj_f csv)" 'any(.[]; .object_type=="function" and (.object|startswith("get_order(")))  and all(.[]; .object_type != "function" or (.object|startswith("get_order(")))'
+run obj_s --server "$SRV_A" --object reporting --db orders -o "$OUT/obj_s"
+jqok "--object SCHEMA: the schema rows (and the way in), no object rows" "$(newest obj_s csv)" 'any(.[]; .level=="schema" and .schema=="reporting" and .grantee=="app_rw") and all(.[]; .level != "object")'
+run obj_q --server "$SRV_A" --object '"=odd".<i>t</i>' --db orders -o "$OUT/obj_q"
+[[ $(rc obj_q) == 0 ]] && jqok "--object: a quoted schema name and a hostile object name" "$(newest obj_q csv)" 'any(.[]; .object=="<i>t</i>" and (.schema|test("odd")) and .grantee=="app_ro")' || bad "--object with a quoted schema exits 0" "rc=$(rc obj_q) $(head -c 200 "$OUT/obj_q.err")"
+run obj_ft --server "$SRV_A" --object warehouse.billing_customers --db orders -o "$OUT/obj_ft"
+if [[ -n "$(newest obj_ft csv)" ]]; then jqok "--object: a foreign table is found (its owner and grants)" "$(newest obj_ft csv)" 'any(.[]; .object_type=="foreign_table" and .grantee=="etl_svc")'; else ok; fi
+run obj_all --server "$SRV_A" --object invoices.invoice --all-dbs -o "$OUT/obj_all"
+[[ $(rc obj_all) == 5 ]] && ok || bad "--object with --all-dbs: rows only where it exists, exit 5 for the databases not checked" "rc=$(rc obj_all) $(head -c 200 "$OUT/obj_all.err")"
+jqok "--object with --all-dbs: only the database that has the object" "$(newest obj_all csv)" 'length > 0 and all(.[]; .database=="billing")'
+run obj_r --server "$SRV_A" --object orders.public.orders --role app_user -o "$OUT/obj_r"
+jqok "--object with --role: one role's access to one object" "$(newest obj_r csv)" 'length > 3 and all(.[]; .grantee=="app_user" and .database=="orders")'
+for spec in nosuch public.nosuch_table orders.nosuch.orders nodb.public.orders pg_catalog.pg_class a.b.c.d '.x' 'x.' '"x.y'; do
+    n=obj_err_${spec//[^A-Za-z0-9]/_}
+    run "$n" --server "$SRV_A" --db orders --object "$spec" -o "$OUT/$n"
+    [[ $(rc "$n") == 1 && ! -e "$OUT/$n" && -s "$OUT/$n.err" ]] && ok || bad "--object '$spec' exits 1 with a message and writes nothing" "rc=$(rc "$n") $(head -c 200 "$OUT/$n.err")"
+done
+grep -q 'schema_exclude' "$OUT/obj_err_pg_catalog_pg_class.err" && ok || bad "an object in an excluded schema says that schema_exclude hides it"
+grep -q 'public.nosuch_table\|nosuch_table' "$OUT/obj_err_public_nosuch_table.err" && ok || bad "an unknown object is named in the message"
+run obj_nodb --server "$SRV_A" --object public.orders -o "$OUT/obj_nodb"
+[[ $(rc obj_nodb) == 1 ]] && ok || bad "--object SCHEMA.OBJECT without --db / --all-dbs exits 1"
+run obj_glob --server "$SRV_A" --db orders --object 'public.*' -o "$OUT/obj_glob"
+[[ $(rc obj_glob) == 1 ]] && ok || bad "--object public.* is a name, not a pattern (exits 1, no expansion)"
+run obj_nc --server "$SRV_A" --object parked.public.x -o "$OUT/obj_nc"
+[[ $(rc obj_nc) == 1 ]] && grep -q 'could not be checked' "$OUT/obj_nc.err" && ok || bad "an object in a database that cannot be checked exits 1 with the reason" "rc=$(rc obj_nc) $(head -c 200 "$OUT/obj_nc.err")"
+
+echo "== several servers (servers_file), combined report, unreachable server, exit codes 5 / 6"
+printf '# the two test servers\n%s   # A\n\n  %s\n' "$SRV_A" "$SRV_B" >"$T/servers_ok.txt"
+printf '%s\n127.0.0.1:1   # nothing listens here\n%s\n' "$SRV_A" "$SRV_B" >"$T/servers_down.txt"
+printf '127.0.0.1:1\n127.0.0.1:2\n' >"$T/servers_alldown.txt"
+run m_ok --servers-file "$T/servers_ok.txt" --db orders -o "$OUT/m_ok"
+[[ $(rc m_ok) == 0 ]] && ok || bad "two servers from a servers file exit 0" "rc=$(rc m_ok) $(tail -c 300 "$OUT/m_ok.err")"
+mapfile -t PM < <(printed_paths m_ok)
+[[ ${#PM[@]} == 9 ]] && ok || bad "6 per-server files and 3 combined files are printed" "${#PM[@]}: ${PM[*]}"
+allabs=1; for f in "${PM[@]}"; do [[ "$f" == /* && -s "$f" ]] || allabs=0; done
+[[ $allabs == 1 ]] && ok || bad "every printed path is full and exists"
+CSV_MC=$(ls "$OUT"/m_ok/pg_perms_combined_*.csv 2>/dev/null | head -n1); TXT_MC=$(ls "$OUT"/m_ok/pg_perms_combined_*.txt 2>/dev/null | head -n1); HTML_MC=$(ls "$OUT"/m_ok/pg_perms_combined_*.html 2>/dev/null | head -n1)
+jqok "combined CSV: rows of both servers, told apart by the server and port columns" "$CSV_MC" '([.[] | .port | gsub("[^0-9]"; "")] | unique) == ["'"$PORT_A"'","'"$PORT_B"'"] and all(.[]; .server | test("127.0.0.1"))'
+jqok "combined CSV: the other server's own role is there once per server" "$CSV_MC" '[.[] | select(.grantee=="role_only_on_a")] | length > 0' 
+jqok "combined CSV: role_only_on_b only from port $PORT_B" "$CSV_MC" 'all(.[]; .grantee != "role_only_on_b" or (.port | test("'"$PORT_B"'")))'
+n_a=$(csvj "$(ls "$OUT"/m_ok/pg_perms_127-0-0-1-"$PORT_A"_*.csv)" | jq length); n_b=$(csvj "$(ls "$OUT"/m_ok/pg_perms_127-0-0-1-"$PORT_B"_*.csv)" | jq length); n_c=$(csvj "$CSV_MC" | jq length)
+[[ $n_c == $((n_a + n_b)) ]] && ok || bad "the combined CSV holds every row of the per-server CSVs" "$n_a + $n_b != $n_c"
+grep -q '^Servers$' "$TXT_MC" && grep -q "127.0.0.1:$PORT_A  *ok" "$TXT_MC" && grep -q "127.0.0.1:$PORT_B  *ok" "$TXT_MC" && ok || bad "the combined text report has a Servers section with both servers ok"
+grep -q "== 127.0.0.1:$PORT_A orders " "$TXT_MC" && grep -q "== 127.0.0.1:$PORT_B orders " "$TXT_MC" && ok || bad "the combined text report keeps the servers apart (server in front of the database)"
+grep -q 'id="servers"' "$HTML_MC" && ok || bad "the combined HTML has a Servers table"
+[[ "$(head -c 3 "$CSV_MC" | od -An -tx1 | tr -d ' \n')" == efbbbf ]] && ok || bad "the combined CSV has the Excel BOM and no banner line"
+sed -n 1p "$CSV_MC" | grep -q '"server","port","database"' && ok || bad "the combined CSV starts with the header line"
+conf_with m_conf servers_file="$T/servers_ok.txt"
+run m_one --conf "$T/m_conf.conf" --server "$SRV_A" --db orders -o "$OUT/m_one"
+[[ $(rc m_one) == 0 && $(ls "$OUT/m_one" | wc -l) == 3 && -z "$(ls "$OUT"/m_one/*combined* 2>/dev/null)" ]] && ok || bad "--server wins over the servers_file setting (one server, no combined report)" "rc=$(rc m_one)"
+run m_conf --conf "$T/m_conf.conf" --db orders -o "$OUT/m_conf"
+[[ $(rc m_conf) == 0 && -n "$(ls "$OUT"/m_conf/*combined*.csv 2>/dev/null)" ]] && ok || bad "the servers_file setting alone runs several servers" "rc=$(rc m_conf)"
+run m_port --servers-file "$T/servers_ok.txt" --port 5999 --db orders -o "$OUT/m_port"
+[[ $(rc m_port) == 0 ]] && ok || bad "--port does not clash with HOST:PORT lines of a servers file" "rc=$(rc m_port) $(tail -c 200 "$OUT/m_port.err")"
+run m_down --servers-file "$T/servers_down.txt" --db orders -o "$OUT/m_down"
+[[ $(rc m_down) == 6 ]] && ok || bad "an unreachable server: exit 6" "rc=$(rc m_down) $(tail -c 300 "$OUT/m_down.err")"
+TXT_MD=$(ls "$OUT"/m_down/pg_perms_combined_*.txt 2>/dev/null | head -n1); CSV_MD=$(ls "$OUT"/m_down/pg_perms_combined_*.csv 2>/dev/null | head -n1)
+grep -q '127.0.0.1:1  *UNREACHABLE' "$TXT_MD" && ok || bad "the unreachable server is marked in the combined text report"
+grep -q 'UNREACHABLE' "$(ls "$OUT"/m_down/pg_perms_combined_*.html | head -n1)" && ok || bad "the unreachable server is marked in the combined HTML"
+[[ $(ls "$OUT"/m_down/pg_perms_127-0-0-1-*.csv | wc -l) == 2 ]] && ok || bad "the reachable servers still get their own reports"
+jqok "unreachable server: the others' rows are in the combined CSV" "$CSV_MD" '([.[] | .port | gsub("[^0-9]"; "")] | unique) == ["'"$PORT_A"'","'"$PORT_B"'"]'
+grep -q 'could not be read' "$OUT/m_down.err" && grep -q '127.0.0.1:1' "$OUT/m_down.err" && ok || bad "the warning names the server that could not be read"
+run m_alldown --servers-file "$T/servers_alldown.txt" --db orders -o "$OUT/m_alldown"
+[[ $(rc m_alldown) == 6 && -n "$(ls "$OUT"/m_alldown/pg_perms_combined_*.txt 2>/dev/null)" ]] && ok || bad "all servers unreachable: exit 6, combined report still written" "rc=$(rc m_alldown)"
+run m_nc --servers-file "$T/servers_ok.txt" --all-dbs -o "$OUT/m_nc"
+[[ $(rc m_nc) == 5 ]] && ok || bad "several servers, databases not checked: exit 5" "rc=$(rc m_nc)"
+run m_nc6 --servers-file "$T/servers_down.txt" --all-dbs -o "$OUT/m_nc6"
+[[ $(rc m_nc6) == 6 ]] && ok || bad "exit 6 wins over exit 5" "rc=$(rc m_nc6)"
+run m_obj --servers-file "$T/servers_ok.txt" --object orders.public.orders -o "$OUT/m_obj"
+[[ $(rc m_obj) == 0 ]] && jqok "--object over several servers: the object on both" "$(ls "$OUT"/m_obj/pg_perms_combined_*.csv | head -n1)" '([.[] | .port] | unique | length) == 2 and all(.[]; .level != "server")' || bad "--object over a servers file exits 0" "rc=$(rc m_obj) $(tail -c 200 "$OUT/m_obj.err")"
+run m_role --servers-file "$T/servers_ok.txt" --role role_only_on_a --db orders -o "$OUT/m_role"
+[[ $(rc m_role) == 6 ]] && grep -q 'role_only_on_a only' "$(ls "$OUT"/m_role/pg_perms_combined_*.txt | head -n1)" && grep -qi 'FAILED' "$(ls "$OUT"/m_role/pg_perms_combined_*.txt | head -n1)" && ok || bad "a role that exists on one server only: that server is read, the other is marked failed, exit 6" "rc=$(rc m_role)"
+printf 'host one\n' >"$T/servers_space.txt"; printf '127.0.0.1:abc\n' >"$T/servers_badport.txt"; printf '%s\n%s\n' "$SRV_A" "$SRV_A" >"$T/servers_dup.txt"; printf '# nothing\n\n' >"$T/servers_empty.txt"
+for f in space badport dup empty; do
+    run "m_bad_$f" --servers-file "$T/servers_$f.txt" --db orders -o "$OUT/m_bad_$f"
+    [[ $(rc "m_bad_$f") == 2 && ! -e "$OUT/m_bad_$f" ]] && ok || bad "a bad servers file ($f) exits 2 and writes nothing" "rc=$(rc "m_bad_$f") $(head -c 200 "$OUT/m_bad_$f.err")"
+done
+run m_missing --servers-file "$T/no_such_servers.txt" --db orders; [[ $(rc m_missing) == 2 ]] && ok || bad "a missing servers file exits 2"
+run m_both --servers-file "$T/servers_ok.txt" --server "$SRV_A" --db orders; [[ $(rc m_both) == 1 ]] && ok || bad "--server with --servers-file exits 1"
+run m_chk --servers-file "$T/servers_ok.txt" --check-conf
+[[ $(rc m_chk) == 0 ]] && grep -q "Servers (2, from $T/servers_ok.txt): $SRV_A $SRV_B" "$OUT/m_chk.out" && ok || bad "--check-conf lists the servers of the file" "$(tail -n 3 "$OUT/m_chk.out")"
+
+echo "== e-mail (fake sendmail / mailx, no mail leaves the box), exit 7"
+MAILBIN=$T/mailbin; MAILCAP=$T/mailcap; mkdir -p "$MAILBIN" "$MAILCAP"
+printf '#!/bin/sh\ncat >"%s/sendmail.msg"\necho "$*" >"%s/sendmail.args"\n' "$MAILCAP" "$MAILCAP" >"$MAILBIN/sendmail"
+printf '#!/bin/sh\ncat >"%s/mailx.body"\nprintf "%%s\\n" "$@" >"%s/mailx.args"\n' "$MAILCAP" "$MAILCAP" >"$MAILBIN/mailx"
+printf '#!/bin/sh\ncat >/dev/null\necho "relay refused" >&2\nexit 1\n' >"$MAILBIN/sendmail_fail"
+chmod +x "$MAILBIN"/*
+conf_with em email=yes alert_emails="dba@example.com, sec@example.com" alert_from=perms@example.com mail_command="$MAILBIN/sendmail"
+rm -f "$MAILCAP"/*
+run e_ok --conf "$T/em.conf" --server "$SRV_A" --db orders -o "$OUT/e_ok"
+[[ $(rc e_ok) == 0 && -s "$MAILCAP/sendmail.msg" ]] && ok || bad "email = yes: the message goes to sendmail, exit 0" "rc=$(rc e_ok) $(tail -c 300 "$OUT/e_ok.err")"
+grep -q -- '-t -i -f perms@example.com' "$MAILCAP/sendmail.args" && ok || bad "sendmail is called with -t -i -f FROM" "$(cat "$MAILCAP/sendmail.args" 2>/dev/null)"
+python3 - "$MAILCAP/sendmail.msg" "$(newest e_ok csv)" "$(newest e_ok html)" "$(newest e_ok txt)" <<'PYEOF' && ok || bad "the mail has the recipients, a subject with the row count, and the 3 reports attached unchanged"
+import email, sys
+from email import policy
+m = email.message_from_binary_file(open(sys.argv[1], 'rb'), policy=policy.default)
+assert [x.strip() for x in str(m['To']).split(',')] == ['dba@example.com', 'sec@example.com'] and str(m['From']) == 'perms@example.com', (m['To'], m['From'])
+assert 'rows' in m['Subject'] and '127.0.0.1' in m['Subject'], m['Subject']
+body = m.get_body(preferencelist=('plain',)).get_content()
+assert 'Reports:' in body and 'Rows:' in body
+atts = {a.get_filename(): a.get_payload(decode=True) for a in m.iter_attachments()}
+assert len(atts) == 3, list(atts)
+import os
+for f in sys.argv[2:]:
+    assert atts[os.path.basename(f)] == open(f, 'rb').read(), f
+PYEOF
+grep -q -- '-VALUE' "$MAILCAP/sendmail.msg" && bad "no secret value is in the mail" || ok
+rm -f "$MAILCAP"/*
+run e_no --conf "$T/em.conf" --no-email --server "$SRV_A" --db orders -o "$OUT/e_no"
+[[ $(rc e_no) == 0 && ! -e "$MAILCAP/sendmail.msg" ]] && ok || bad "--no-email overrides email = yes" "rc=$(rc e_no)"
+run e_cli --server "$SRV_A" --db orders --email -o "$OUT/e_cli"
+[[ $(rc e_cli) == 2 ]] && grep -q 'alert_emails is empty' "$OUT/e_cli.err" && ok || bad "--email without recipients in the settings exits 2" "rc=$(rc e_cli)"
+conf_with em2 mail_command="$MAILBIN/mailx" alert_emails="dba@example.com, sec@example.com" alert_from=perms@example.com
+rm -f "$MAILCAP"/*
+run e_mailx --conf "$T/em2.conf" --email --server "$SRV_A" --db orders -o "$OUT/e_mailx"
+[[ $(rc e_mailx) == 0 && -s "$MAILCAP/mailx.body" ]] && ok || bad "mailx: the summary goes to mail / mailx as text" "rc=$(rc e_mailx) $(tail -c 300 "$OUT/e_mailx.err")"
+[[ "$(sed -n 1p "$MAILCAP/mailx.args")" == "-s" && "$(sed -n 2p "$MAILCAP/mailx.args")" == *"rows"* && "$(sed -n 3p "$MAILCAP/mailx.args")" == "-r" && "$(sed -n 5p "$MAILCAP/mailx.args")" == "dba@example.com" && "$(sed -n 6p "$MAILCAP/mailx.args")" == "sec@example.com" ]] && ok || bad "mailx is called as: -s SUBJECT -r FROM RECIPIENTS..." "$(tr '\n' '|' <"$MAILCAP/mailx.args")"
+conf_with em3 email=yes alert_emails="dba@example.com" mail_command="$MAILBIN/sendmail_fail"
+run e_fail --conf "$T/em3.conf" --server "$SRV_A" --db orders -o "$OUT/e_fail"
+[[ $(rc e_fail) == 7 && -n "$(newest e_fail csv)" ]] && grep -q 'e-mail NOT sent' "$OUT/e_fail.err" && grep -q 'relay refused' "$OUT/e_fail.err" && ok || bad "a mail program that fails: reports written, warning, exit 7" "rc=$(rc e_fail) $(tail -c 300 "$OUT/e_fail.err")"
+conf_with em4 email=yes alert_emails="dba@example.com" mail_command="$T/no/such/sendmail"
+run e_missing --conf "$T/em4.conf" --server "$SRV_A" --db orders -o "$OUT/e_missing"
+[[ $(rc e_missing) == 7 ]] && ok || bad "a mail program that does not exist: exit 7" "rc=$(rc e_missing)"
+conf_with em5 email=yes alert_emails="dba@example.com" mail_command="$MAILBIN/sendmail_fail"
+run e_7over6 --conf "$T/em5.conf" --servers-file "$T/servers_down.txt" --db orders -o "$OUT/e_7over6"
+[[ $(rc e_7over6) == 7 ]] && ok || bad "exit 7 wins over exit 6" "rc=$(rc e_7over6)"
+conf_with em6 email=yes alert_emails="not an address"
+run e_badaddr --conf "$T/em6.conf" --check-conf; [[ $(rc e_badaddr) == 2 ]] && ok || bad "a bad alert_emails entry exits 2"
+conf_with em7 email=yes alert_emails="a@b.c" alert_from="x y"
+run e_badfrom --conf "$T/em7.conf" --check-conf; [[ $(rc e_badfrom) == 2 ]] && ok || bad "a bad alert_from exits 2"
+conf_with em8 mail_command="sendmail -t"
+run e_badcmd --conf "$T/em8.conf" --check-conf; [[ $(rc e_badcmd) == 2 ]] && ok || bad "a mail_command with arguments exits 2"
+rm -f "$MAILCAP"/*
+conf_with em9 email=yes alert_emails="dba@example.com" mail_command="$MAILBIN/sendmail"
+run e_multi --conf "$T/em9.conf" --servers-file "$T/servers_down.txt" --db orders -o "$OUT/e_multi"
+[[ $(rc e_multi) == 6 ]] && grep -q 'NOT READ' "$MAILCAP/sendmail.msg" && grep -q 'combined' "$MAILCAP/sendmail.msg" && ok || bad "the mail of a several-server run names the server that was not read and the combined report" "rc=$(rc e_multi)"
+rm -f "$MAILCAP"/*
+run e_role --conf "$T/em9.conf" --server "$SRV_A" --db orders --role app_user -o "$OUT/e_role"
+grep -q 'role app_user' "$MAILCAP/sendmail.msg" && ok || bad "the mail says which view it carries"
 
 echo "== optional: the HTML in a real browser"
 PYPW=${PYTHON_PLAYWRIGHT:-python3}

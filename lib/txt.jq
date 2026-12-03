@@ -7,14 +7,22 @@ def who: .grantee + (if .role_can_login == "" then "" else " (" + (if .role_can_
 .databases as $dbs
 | .rows as $rows
 | "PostgreSQL permissions inventory",
-  "Server:      \(.meta.host):\(.meta.port)",
+  "Server:      \(.meta.label // "\(.meta.host):\(.meta.port)")",
   "PostgreSQL:  \($info.version_short)",
   "Generated:   \(.meta.collected_at) (\($info.generated_utc))",
   "Scope:       \($info.scope_label)",
+  (if $info.view_label != "" then "View:        \($info.view_label)" else empty end),
   "Session:     read-only transaction, statement_timeout=\(.meta.statement_timeout)",
   "Roles:       include \($info.role_include); exclude \($info.role_exclude)  (memberships in excluded roles are still listed)",
   "Schemas:     include \($info.schema_include); exclude \($info.schema_exclude)",
   "Totals:      \(.summary.rows) rows; \(.summary.roles) roles (\(.summary.logins) logins, \(.summary.groups) groups); \(.summary.needs_set_role) need SET ROLE; \(.summary.checked) of \(.summary.databases) databases checked",
+  ( if .servers then
+      (.servers | maxlen(.label)) as $wl
+      | "", "Servers",
+        ("  " + ("SERVER" | pad([$wl, 6] | max)) + "  STATUS       VERSION           ROWS  NOTE"),
+        (.servers[] | "  " + (.label | pad([$wl, 6] | max)) + "  " + ((if .status == "ok" then "ok" else (.status | ascii_upcase) end) | pad(11)) + "  "
+            + (.version | pad(16)) + "  " + (.rows | pad(4)) + "  " + (if .status == "ok" then (if .not_checked > 0 then "\(.not_checked) of \(.databases) databases not checked" else "" end) else .reason end))
+    else empty end ),
   "",
   "Databases",
   ( ($dbs | maxlen(.name)) as $wn
@@ -24,7 +32,7 @@ def who: .grantee + (if .role_can_login == "" then "" else " (" + (if .role_can_
         + (.roles_with_access | pad(5)) + "  " + ((if .checked then "checked" else "NOT CHECKED" end) | pad(11)) + "  " + .connect_label
         + (if .checked then "" else "  [" + .reason + "]" end)) ),
   "",
-  ( ((["(server)"] + ($dbs | map(.name))) | unique_by(.)) as $order
+  ( ($rows | map(.database) | reduce .[] as $x ([]; if index($x) then . else . + [$x] end)) as $order
     | ($order[] | . as $d
         | ($rows | map(select(.database == $d))) as $g
         | select(($g | length) > 0)

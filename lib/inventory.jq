@@ -9,11 +9,15 @@
 #   $host $port $collected   what the rows say about the server and the run
 #   $dbf                     the per-database facts (lib/dbfacts.sql) of the checked databases: [{database name: facts}]
 #   $collapse $names_max     collapse_same_schema (bool), collapse_names_max (how many names a collapsed row lists)
+#   $role                    "" or a role name: keep only the rows of that role (its own and inherited ones)
+#   $with_public             with $role: keep the PUBLIC rows too (what every role gets)
+#   $target                     null, or {db, schema, name}: reverse lookup of one schema (name null) or one object
 # Output: {meta, databases, rows, summary}. One row is one privilege (or one comma-joined set of them) for one role on one
 # object through one access path (direct, via a group chain, PUBLIC).
 include "common";
 
 . as $f
+| (if $target != null then true else $owners_once end) as $oo
 | ($f.roles | map({(.name): .}) | add // {}) as $R
 | ($f.roles | map(select((.name | globmatch($inc; null)) and (((.name | globmatch($exc; null))) | not)))) as $vis
 | ($vis | map(.name)) as $visn
@@ -54,14 +58,6 @@ include "common";
           | row($db; $level; $ot; $schema; $obj; $m; $priv; $g; $e.grantor; ($p.chain | join(" → "));
                 ($p.effective | yn); ((($p.effective | not) and $p.set) | yn); nj($notes; via_note($p; $m))) )
       end;
-  # a default-privilege entry is a template for future objects: only the grantee itself (or PUBLIC) is listed, no group chains
-  def grant_rows_direct($db; $level; $ot; $schema; $obj; $notes):
-    . as $e
-    | ($e.priv | if . == "TEMPORARY" then "TEMP" else . end) as $priv
-    | ($e.grantable | yn) as $g
-    | if $e.grantee == "PUBLIC" then row($db; $level; $ot; $schema; $obj; "PUBLIC"; $priv; $g; $e.grantor; "PUBLIC"; "yes"; "no"; $notes)
-      elif visible($e.grantee) then row($db; $level; $ot; $schema; $obj; $e.grantee; $priv; $g; $e.grantor; "direct"; "yes"; "no"; $notes)
-      else empty end;
   # every role that reaches $own through memberships holds the owner's full access (shown once instead of on every object)
   def owner_member_rows($db; $level; $ot; $schema; $obj; $own; $what; $nc):
     $visn[] as $m | $P[$m][] | select(.target == $own) | . as $p
@@ -107,11 +103,11 @@ include "common";
     ( $f.tablespaces[] | . as $t
       | ( if visible($t.owner) and $t.oid >= 16384 then
             row("(server)"; "server"; "tablespace"; ""; $t.name; $t.owner; "OWNER"; ""; ""; "direct"; "yes"; "no";
-                "tablespace owner" + (if $owners_once then "; implicit full access" else "" end))
+                "tablespace owner" + (if $oo then "; implicit full access" else "" end))
           else empty end ),
-        ( $t.acl[] | select(($owners_once | not) or .grantee != $t.owner) | grant_rows("(server)"; "server"; "tablespace"; ""; $t.name; "") ) ),
+        ( $t.acl[] | select(($oo | not) or .grantee != $t.owner) | grant_rows("(server)"; "server"; "tablespace"; ""; $t.name; "") ) ),
     ( $f.parameters[] | . as $p
-      | $p.acl[] | select(($owners_once | not) or ((($R[.grantee].super) // false) | not))
+      | $p.acl[] | select(($oo | not) or ((($R[.grantee].super) // false) | not))
       | grant_rows("(server)"; "server"; "parameter"; ""; $p.name; "") );
 
 # ------------------------------------------------------------------ database level
@@ -120,10 +116,10 @@ include "common";
   def db_rows($d; $nc):
     ( if visible($d.owner) then
         row($d.name; "database"; "database"; ""; $d.name; $d.owner; "OWNER"; ""; ""; "direct"; "yes"; "no";
-            nj($nc; "database owner" + (if $owners_once then "; implicit full access on this database" else "" end)))
+            nj($nc; "database owner" + (if $oo then "; implicit full access on this database" else "" end)))
       else empty end ),
-    ( $d.acl[] | select(($owners_once | not) or .grantee != $d.owner) | grant_rows($d.name; "database"; "database"; ""; $d.name; $nc) ),
-    ( if $owners_once then
+    ( $d.acl[] | select(($oo | not) or .grantee != $d.owner) | grant_rows($d.name; "database"; "database"; ""; $d.name; $nc) ),
+    ( if $oo then
         ( $vis[] | select(.super)
           | full_row($d.name; .name; "yes"; "direct"; "yes"; "no"; nj($nc; "superuser: implicit full access; not repeated on schemas or objects")) ),
         ( $visn[] as $m | $P[$m][] | select(.target as $t | ($full | index($t)) != null) | . as $p
@@ -133,6 +129,16 @@ include "common";
           | full_row($d.name; $m; ""; ($p.chain | join(" → ")); ($p.effective | yn); ((($p.effective | not) and $p.set) | yn);
                      nj($nc; nj("full access as a member of the database owner \($d.owner)"; (if $p.effective then "" else via_note($p; $m) end)))) )
       else empty end );
+
+  # pg_read_all_data / pg_write_all_data: a member holds SELECT (or INSERT / UPDATE / DELETE) on every table, view and sequence
+  # and USAGE on every schema of every database, whatever the object privileges say. One row set per database and member.
+  def predef_rows($d; $nc):
+    {"pg_read_all_data": ["SELECT", "USAGE"], "pg_write_all_data": ["INSERT", "UPDATE", "DELETE", "USAGE"]} as $pd
+    | $visn[] as $m | $P[$m][] | select($pd[.target] != null) | . as $p
+    | $pd[$p.target][] as $priv
+    | row($d.name; "database"; "predefined_role"; ""; $p.target; $m; $priv; ""; ""; ($p.chain | join(" → ")); ($p.effective | yn); ((($p.effective | not) and $p.set) | yn);
+          nj($nc; nj("\($p.target): \(if $p.target == "pg_read_all_data" then "SELECT on all tables, views and sequences" else "INSERT, UPDATE and DELETE on all tables, views and sequences" end) and USAGE on all schemas, whatever the object privileges say (row-level security still applies)";
+                     (if $p.effective then "" else via_note($p; $m) end))));
 
   # the database list: who can connect and how many login roles effectively can
   def db_entry($d; $st):
@@ -172,12 +178,12 @@ include "common";
     | (if .owner == "pg_database_owner" then "owned by pg_database_owner, which is the database owner" else "" end) as $ownnote
     | ( if visible($own) then
           row($d.name; "schema"; "schema"; $s.name; $s.name; $own; "OWNER"; ""; ""; "direct"; "yes"; "no";
-              njs([$nc, "schema owner" + (if $owners_once then "; implicit USAGE and CREATE on this schema" else "" end), $ownnote]))
+              njs([$nc, "schema owner" + (if $oo then "; implicit USAGE and CREATE on this schema" else "" end), $ownnote]))
         else empty end ),
       ( $s.acl[] | (if .grantee == "pg_database_owner" then .grantee = $d.owner else . end)
-        | select(($owners_once | not) or .grantee != $own)
+        | select(($oo | not) or .grantee != $own)
         | grant_rows($d.name; "schema"; "schema"; $s.name; $s.name; $nc) ),
-      ( if $owners_once and (($full | index($own)) == null) then owner_member_rows($d.name; "schema"; "schema"; $s.name; $s.name; $own; "schema owner"; $nc) else empty end );
+      ( if $oo and (($full | index($own)) == null) then owner_member_rows($d.name; "schema"; "schema"; $s.name; $s.name; $own; "schema owner"; $nc) else empty end );
 
   # owners_once: the owner of the objects of a schema is shown once, with the members of the owner role, not on each object
   def owner_summary($d; $nc; $x):
@@ -198,9 +204,9 @@ include "common";
 
   def obj_rows($d; $nc; $x):
     ( [$x.relations[], $x.functions[], $x.types[], $x.languages[]][] | . as $o
-      | $o.acl[] | select(($owners_once | not) or .grantee != $o.owner)
+      | $o.acl[] | select(($oo | not) or .grantee != $o.owner)
       | grant_rows($d.name; "object"; $o.kind; $o.schema; $o.name; $nc) ),
-    ( $x.col_privs[] | . as $c | $c.acl[] | select(($owners_once | not) or .grantee != $c.owner)
+    ( $x.col_privs[] | . as $c | $c.acl[] | select(($oo | not) or .grantee != $c.owner)
       | grant_rows($d.name; "object"; "column"; $c.schema; $c.table; $nc) | .column = $c.column ),
     ( $x.policies[] | . as $p | ($p.roles[] | select(. != null)) as $r
       | {grantee: $r, priv: $p.cmd, grantable: null, grantor: ""}
@@ -210,7 +216,7 @@ include "common";
     $x.default_acls[] | . as $da
     | ($da.schema // "") as $sch
     | ("future \(plural | .[$da.kind] // $da.kind) \(if $da.schema then "in \($da.schema)" else "in every schema (global default)" end) created by \($da.creator)") as $nt
-    | ( $da.acl[] | select(($owners_once | not) or .grantee != $da.creator) | grant_rows_direct($d.name; "default"; $da.kind; $sch; "(default)"; nj($nc; $nt)) ),
+    | ( $da.acl[] | select(($oo | not) or .grantee != $da.creator) | grant_rows($d.name; "default"; $da.kind; $sch; "(default)"; nj($nc; $nt)) ),
       ( if $da.revokes_public then
           row($d.name; "default"; $da.kind; $sch; "(default)"; "PUBLIC"; "NONE"; ""; $da.creator; "PUBLIC"; "yes"; "no";
               nj($nc; "the built-in default PUBLIC privileges are revoked for " + $nt))
@@ -220,18 +226,18 @@ include "common";
     ( $x.fdws[] | . as $w
       | ( if visible($w.owner) then
             row($d.name; "fdw"; "foreign_data_wrapper"; ""; $w.name; $w.owner; "OWNER"; ""; ""; "direct"; "yes"; "no";
-                njs([$nc, "wrapper owner" + (if $owners_once then "; implicit USAGE" else "" end), opts_note($w.options)]))
+                njs([$nc, "wrapper owner" + (if $oo then "; implicit USAGE" else "" end), opts_note($w.options)]))
           else empty end ),
-        ( $w.acl[] | select(($owners_once | not) or .grantee != $w.owner) | grant_rows($d.name; "fdw"; "foreign_data_wrapper"; ""; $w.name; $nc) ),
-        ( if $owners_once and (($full | index($w.owner)) == null) then owner_member_rows($d.name; "fdw"; "foreign_data_wrapper"; ""; $w.name; $w.owner; "foreign data wrapper owner"; $nc) else empty end ) ),
+        ( $w.acl[] | select(($oo | not) or .grantee != $w.owner) | grant_rows($d.name; "fdw"; "foreign_data_wrapper"; ""; $w.name; $nc) ),
+        ( if $oo and (($full | index($w.owner)) == null) then owner_member_rows($d.name; "fdw"; "foreign_data_wrapper"; ""; $w.name; $w.owner; "foreign data wrapper owner"; $nc) else empty end ) ),
     ( $x.fservers[] | . as $s
       | ("wrapper=\($s.wrapper)" + (if $s.type then "; type=\($s.type)" else "" end) + (if $s.version then "; version=\($s.version)" else "" end)) as $sn
       | ( if visible($s.owner) then
             row($d.name; "fdw"; "foreign_server"; ""; $s.name; $s.owner; "OWNER"; ""; ""; "direct"; "yes"; "no";
-                njs([$nc, $sn, "server owner" + (if $owners_once then "; implicit USAGE" else "" end), opts_note($s.options)]))
+                njs([$nc, $sn, "server owner" + (if $oo then "; implicit USAGE" else "" end), opts_note($s.options)]))
           else empty end ),
-        ( $s.acl[] | select(($owners_once | not) or .grantee != $s.owner) | grant_rows($d.name; "fdw"; "foreign_server"; ""; $s.name; nj($nc; $sn)) ),
-        ( if $owners_once and (($full | index($s.owner)) == null) then owner_member_rows($d.name; "fdw"; "foreign_server"; ""; $s.name; $s.owner; "foreign server owner"; $nc) else empty end ) ),
+        ( $s.acl[] | select(($oo | not) or .grantee != $s.owner) | grant_rows($d.name; "fdw"; "foreign_server"; ""; $s.name; nj($nc; $sn)) ),
+        ( if $oo and (($full | index($s.owner)) == null) then owner_member_rows($d.name; "fdw"; "foreign_server"; ""; $s.name; $s.owner; "foreign server owner"; $nc) else empty end ) ),
     ( $x.user_mappings[] | . as $u | select($u.local == "PUBLIC" or visible($u.local))
       | (if $u.options_visible then
            (($u.options // []) | map(optk) | map(select(.k == "user")) | .[0].v) as $ru
@@ -250,7 +256,7 @@ include "common";
       | ( if visible($t.owner) then
             row($d.name; "fdw"; "foreign_table"; $t.schema; $t.name; $t.owner; "OWNER"; ""; ""; "direct"; "yes"; "no"; njs([$nc, $tn, opts_note($more)]))
           else empty end ),
-        ( $t.acl[] | select(($owners_once | not) or .grantee != $t.owner) | grant_rows($d.name; "fdw"; "foreign_table"; $t.schema; $t.name; nj($nc; $tn)) ) );
+        ( $t.acl[] | select(($oo | not) or .grantee != $t.owner) | grant_rows($d.name; "fdw"; "foreign_table"; $t.schema; $t.name; nj($nc; $tn)) ) );
 
   def collapsible: .level == "object" and (.object_type | IN("table", "view", "matview", "sequence", "function", "procedure", "type", "language")) and .column == "";
   # collapse_same_schema: a role with the same privileges on EVERY object of one kind in a schema gets one row, with the names in the notes
@@ -282,19 +288,55 @@ include "common";
         | (if $st.checked then "" else "NOT CHECKED: \($st.reason)" end) as $nc
         | db_rows($d; $nc) ]
     + [ $dbs[] | select($dbfacts[.name] != null) | . as $d | $dbfacts[$d.name] as $x
-        | schema_rows($d; ""; $x), (if $owners_once then owner_summary($d; ""; $x) else empty end),
+        | predef_rows($d; ""),
+          schema_rows($d; ""; $x), (if $oo then owner_summary($d; ""; $x) else empty end),
           obj_rows($d; ""; $x), default_rows($d; ""; $x), fdw_rows($d; ""; $x) ] ) as $raw
+| ( if $target == null then {sel: $raw, lookup: null}
+    else
+      $target as $t
+      | def omatch: (.object == $t.name) or ((.object | sub("\\(.*$"; "")) == $t.name);
+      ( [ $dbs[] | select($dbfacts[.name] != null and ($t.db == null or .name == $t.db)) | . as $d | $dbfacts[$d.name] as $x
+          | select(any($x.schemas[]; .name == $t.schema))
+          | {d: $d,
+             objs: (if $t.name == null then []
+                    else [$x.relations[], $x.functions[], $x.types[], $x.foreign_tables[]]
+                         | map(select(.schema == $t.schema and ((.name == $t.name) or ((.name | sub("\\(.*$"; "")) == $t.name)))) end)} ] ) as $hits0
+      | (if $t.name == null then $hits0 else ($hits0 | map(select(.objs | length > 0))) end) as $hits
+      | ($hits | map(.d.name)) as $hdb
+      | { sel: ( [ $raw[] | select(((.database as $db | $hdb | index($db)) != null) and (
+                      (.level == "database" and (.object_type == "predefined_role" or (.privilege | IN("CONNECT", "ALL", "OWNER"))))
+                      or (.level == "schema" and .schema == $t.schema)
+                      or ($t.name != null and .level == "object" and .schema == $t.schema and .object_type != "owned_objects" and omatch)
+                      or ($t.name != null and .level == "fdw" and .object_type == "foreign_table" and .schema == $t.schema and omatch))) ]
+                 + [ $hits[] | . as $h | $h.objs[] | . as $o
+                     | (if $o.kind == "foreign_table" then "fdw" else "object" end) as $lv
+                     | ( if visible($o.owner) then
+                           row($h.d.name; $lv; $o.kind; $o.schema; $o.name; $o.owner; "OWNER"; ""; ""; "direct"; "yes"; "no"; "object owner; implicit full access")
+                         else empty end ),
+                       ( if ($full | index($o.owner)) == null then
+                           owner_member_rows($h.d.name; $lv; $o.kind; $o.schema; $o.name; $o.owner; "owner of this object"; "")
+                         else empty end ) ] ),
+          lookup: { target: $t,
+                    matches: ($hits | map({database: .d.name, objects: (.objs | map({schema, name, kind, owner}))})),
+                    error: ( if $t.db != null and (($dbs | map(.name)) | index($t.db)) == null then "database \($t.db) is not part of this run"
+                             elif $t.db != null and (($status[$t.db].checked // false) | not) then "database \($t.db) could not be checked (\($status[$t.db].reason // "unknown"))"
+                             elif ($hits0 | length) == 0 then "schema \($t.schema) was not found in any checked database"
+                             elif ($hits | length) == 0 then "no table, view, sequence, function, type or foreign table named \($t.name) in schema \($t.schema)"
+                             else null end) } }
+    end ) as $look
 | def lvl: {"server": 0, "database": 1, "schema": 2, "object": 3, "default": 4, "fdw": 5}[.level] // 9;
-  def otr: {"role_attribute": 0, "role_membership": 1, "role_setting": 2, "tablespace": 3, "parameter": 4, "database": 0, "schema": 0,
+  def otr: {"role_attribute": 0, "role_membership": 1, "role_setting": 2, "tablespace": 3, "parameter": 4, "database": 0, "predefined_role": 1, "schema": 0,
             "owned_objects": 0, "table": 1, "view": 2, "matview": 3, "sequence": 4, "function": 5, "procedure": 6, "type": 7, "language": 8,
             "column": 9, "rls_policy": 10, "foreign_data_wrapper": 0, "foreign_server": 1, "user_mapping": 2, "foreign_table": 3}[.object_type] // 9;
-  ($raw | group_rows | collapse_rows($counts)
+  ($look.sel | group_rows | (if $target == null then collapse_rows($counts) else . end)
+   | (if $role != "" then map(select(.grantee == $role or ($with_public and .grantee == "PUBLIC"))) else . end)
    | map(. + {server: $host, port: $port, collected_at: $collected})
    | sort_by([lvl, ($order[.database] // -1), .schema, otr, .object, .column,
               (if .grantee == "PUBLIC" then 1 else 0 end), .grantee, (if .access_path == "direct" then 0 else 1 end), .access_path, .privilege])) as $rows
 | {meta: {host: $host, port: $port, collected_at: $collected, version: $f.version, version_num: $f.version_num, login: $f.login,
           read_only: $f.read_only, statement_timeout: $f.statement_timeout, has_read_all_settings: $f.has_read_all_settings},
    databases: $dblist,
+   lookup: $look.lookup,
    rows: $rows,
    summary: {roles: ($vis | length), logins: ($vis | map(select(.login)) | length), groups: ($vis | map(select(.login | not)) | length),
              rows: ($rows | length), server_rows: ($rows | map(select(.level == "server")) | length),

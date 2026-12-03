@@ -1,0 +1,55 @@
+PostgreSQL permissions inventory
+Server:      127.0.0.1:55432
+PostgreSQL:  PostgreSQL 17.12
+Generated:   2026-12-03 12:58:01 IST (2026-12-03 07:28:01 UTC)
+Scope:       database orders
+View:        role app_user only (its own and inherited rows, and PUBLIC)
+Session:     read-only transaction, statement_timeout=30s
+Roles:       include *; exclude rds*,pg_*  (memberships in excluded roles are still listed)
+Schemas:     include *; exclude pg_catalog,information_schema,pg_toast
+Totals:      36 rows; 23 roles (13 logins, 10 groups); 0 need SET ROLE; 1 of 1 databases checked
+
+Databases
+  DATABASE  OWNER      ROLES  STATUS       WHO CAN CONNECT
+  orders    app_owner  13     checked      PUBLIC (all roles)
+
+== (server)  (3 rows) ==
+  server  role_attribute   app_user     app_user (login)  ATTRIBUTES  direct             -- LOGIN=yes; SUPERUSER=no; CREATEROLE=no; CREATEDB=no; REPLICATION=no; BYPASSRLS=no; INHERIT=yes; CONNECTION LIMIT=-1; VALID UNTIL=null
+  server  role_membership  app_rw       app_user (login)  MEMBER      direct             -- admin_option=no; inherit_option=yes; set_option=yes
+  server  tablespace       orders_data  app_user (login)  CREATE      app_user → app_rw  -- inherited through the membership chain
+
+== orders  (33 rows) ==
+  database  database              orders                                          app_user (login)  CREATE                          app_user → app_rw              [grantable]  -- inherited through the membership chain
+  database  database              orders                                          app_user (login)  ALL                             app_user → app_rw → app_owner  -- full access as a member of the database owner app_owner
+  database  database              orders                                          PUBLIC            CONNECT, TEMP                   PUBLIC                       
+  database  role_setting          search_path                                     app_user (login)  SET                             direct                         -- value=orders_schema; role-level setting; applies only in database orders
+  schema    schema                =odd                                            app_user (login)  ALL                             app_user → app_rw → app_owner  -- full access as a member of app_owner, the schema owner
+  schema    schema                public                                          app_user (login)  ALL                             app_user → app_rw → app_owner  -- full access as a member of app_owner, the schema owner
+  schema    schema                public                                          PUBLIC            USAGE                           PUBLIC                       
+  schema    schema                reporting                                       app_user (login)  CREATE, USAGE                   app_user → app_rw              -- inherited through the membership chain
+  schema    schema                reporting                                       app_user (login)  ALL                             app_user → app_rw → app_owner  -- full access as a member of app_owner, the schema owner
+  schema    schema                scratch_tmp                                     app_user (login)  ALL                             app_user → app_rw → app_owner  -- full access as a member of app_owner, the schema owner
+  schema    schema                warehouse                                       app_user (login)  ALL                             app_user → app_rw → app_owner  -- full access as a member of app_owner, the schema owner
+  object    language              all languages (3)                               PUBLIC            USAGE                           PUBLIC                         -- same privileges on all 3 languages (c, internal, sql)
+  object    owned_objects         =odd.all objects owned by app_owner (1)         app_user (login)  ALL                             app_user → app_rw → app_owner  -- full access as a member of app_owner, the owner of these objects
+  object    owned_objects         public.all objects owned by app_owner (11)      app_user (login)  ALL                             app_user → app_rw → app_owner  -- full access as a member of app_owner, the owner of these objects
+  object    table                 public.all tables (3)                           app_user (login)  SELECT, INSERT, UPDATE, DELETE  app_user → app_rw              -- inherited through the membership chain; same privileges on all 3 tables in public (customers, order_items, orders)
+  object    table                 public.orders                                   app_user (login)  SELECT                          direct                       
+  object    sequence              public.all sequences (3)                        app_user (login)  USAGE, SELECT, UPDATE           app_user → app_rw              -- inherited through the membership chain; same privileges on all 3 sequences in public (customers_id_seq, order_items_id_seq, orders_id_seq)
+  object    function              public.all functions (2)                        app_user (login)  EXECUTE                         app_user → app_rw              -- inherited through the membership chain; same privileges on all 2 functions in public (get_customer(integer), get_order(integer))
+  object    function              public.get_customer(integer)                    PUBLIC            EXECUTE                         PUBLIC                       
+  object    type                  public.all types (2)                            PUBLIC            USAGE                           PUBLIC                         -- same privileges on all 2 types in public (order_status, zip)
+  object    rls_policy            public.customers                                app_user (login)  ALL                             app_user → app_rw              -- policy customers_by_tenant (permissive); USING ((tenant_id = (current_setting('app.tenant_id'::text, true))::integer)); RLS enabled on public.customers; not forced: the table owner bypasses it; inherited through the membership chain
+  object    rls_policy            public.orders                                   app_user (login)  UPDATE                          app_user → app_rw              -- policy orders_no_zero (restrictive); USING ((id > 0)); RLS enabled on public.orders; forced: the table owner is subject to it too; inherited through the membership chain
+  object    rls_policy            public.orders                                   PUBLIC            SELECT                          PUBLIC                         -- policy orders_read_all (permissive); USING (true); RLS enabled on public.orders; forced: the table owner is subject to it too
+  object    owned_objects         reporting.all objects owned by app_owner (2)    app_user (login)  ALL                             app_user → app_rw → app_owner  -- full access as a member of app_owner, the owner of these objects
+  object    owned_objects         scratch_tmp.all objects owned by app_owner (1)  app_user (login)  ALL                             app_user → app_rw → app_owner  -- full access as a member of app_owner, the owner of these objects
+  object    owned_objects         warehouse.all objects owned by app_owner (1)    app_user (login)  ALL                             app_user → app_rw → app_owner  -- full access as a member of app_owner, the owner of these objects
+  default   function              (default)                                       PUBLIC            NONE                            PUBLIC                         -- the built-in default PUBLIC privileges are revoked for future functions in every schema (global default) created by app_owner
+  default   table                 public.(default)                                app_user (login)  SELECT, INSERT, UPDATE, DELETE  app_user → app_rw              -- future tables in public created by app_owner; inherited through the membership chain
+  default   sequence              public.(default)                                app_user (login)  USAGE, SELECT, UPDATE           app_user → app_rw              -- future sequences in public created by app_owner; inherited through the membership chain
+  fdw       foreign_data_wrapper  postgres_fdw                                    app_user (login)  USAGE                           app_user → app_rw → app_owner  [grantable]  -- inherited through the membership chain
+  fdw       foreign_server        billing_prd                                     app_user (login)  USAGE                           app_user → app_rw              [grantable]  -- wrapper=postgres_fdw; inherited through the membership chain
+  fdw       foreign_server        billing_prd                                     app_user (login)  ALL                             app_user → app_rw → app_owner  -- full access as a member of app_owner, the foreign server owner
+  fdw       user_mapping          legacy_srv                                      PUBLIC            USER MAPPING                    PUBLIC                         -- remote_user=hidden (needs owner or superuser); options hidden (needs owner or superuser)
+
