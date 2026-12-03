@@ -11,7 +11,7 @@ Dark theme, and the same page filtered to database `orders`, level `object` (the
 ![HTML report, dark theme](samples/report-dark.png)
 ![HTML report filtered to the object level of one database](samples/report-light-objects.png)
 
-Sample output from the test fixture (fake roles, including some with hostile names on purpose) is in [samples/](samples/): use the newest `pg_perms_*` files; the older, smaller set is from the first release step. Commands with real output are in [EXAMPLES.md](EXAMPLES.md). What changed is in [CHANGELOG.md](CHANGELOG.md).
+Sample output from the test fixture (fake roles, including some with hostile names on purpose) is in [samples/](samples/): [`pg_perms_127-0-0-1-55432_20261203_121159`](samples/pg_perms_127-0-0-1-55432_20261203_121159.txt) (CSV, [HTML](samples/pg_perms_127-0-0-1-55432_20261203_121159.html) and TXT) and the text report from the second port, [`pg_perms_127-0-0-1-55433_20261203_121159.txt`](samples/pg_perms_127-0-0-1-55433_20261203_121159.txt). The screenshots above are [`report-light.png`](samples/report-light.png), [`report-dark.png`](samples/report-dark.png) and [`report-light-objects.png`](samples/report-light-objects.png). Commands with real output are in [EXAMPLES.md](EXAMPLES.md). What changed is in [CHANGELOG.md](CHANGELOG.md).
 
 ## What it lists (this release)
 

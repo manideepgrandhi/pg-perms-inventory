@@ -1,6 +1,6 @@
 # Examples
 
-Real output from the test fixture: two throw-away servers on 127.0.0.1 (ports 55432 and 55433), PostgreSQL 17, with simulated `rdsadmin` / `rds_superuser`, schemas, tables, policies, default privileges and a postgres_fdw server. Host, role and object names are fake. File paths are shown as if the script lives in `/home/dba/pg-perms-inventory`. The files these examples came from are in [samples/](samples/) (the newest `pg_perms_*55432*` set).
+Real output from the test fixture: two throw-away servers on 127.0.0.1 (ports 55432 and 55433), PostgreSQL 17, with simulated `rdsadmin` / `rds_superuser`, schemas, tables, policies, default privileges and a postgres_fdw server. Host, role and object names are fake. File paths are shown as if the script lives in `/home/dba/pg-perms-inventory`. The files these examples came from are in [samples/](samples/): [`pg_perms_127-0-0-1-55432_20261203_121159`](samples/pg_perms_127-0-0-1-55432_20261203_121159.txt) (CSV, [HTML](samples/pg_perms_127-0-0-1-55432_20261203_121159.html) and TXT) and [`pg_perms_127-0-0-1-55433_20261203_121159.txt`](samples/pg_perms_127-0-0-1-55433_20261203_121159.txt).
 
 In the text report each line is `level  object type  object  grantee  privilege  access path`, then the notes after `--`. The excerpts below keep only the lines that show the point; no line is edited.
 
@@ -206,7 +206,16 @@ The schema rows of that report:
 $ ./pg_perms_inventory.sh --server 127.0.0.1:55433 --all-dbs --formats txt -o samples
 ```
 
-The same login, a different `.pgpass` line, a file named for port 55433, and the `role_only_on_b` role that exists only on that server (`samples/pg_perms_127-0-0-1-55433_*.txt`, newest).
+The same login, a different `.pgpass` line, and a file named for port 55433: [`samples/pg_perms_127-0-0-1-55433_20261203_121159.txt`](samples/pg_perms_127-0-0-1-55433_20261203_121159.txt). The header names that port, and the `role_only_on_b` role exists only on that server:
+
+```
+PostgreSQL permissions inventory
+Server:      127.0.0.1:55433
+PostgreSQL:  PostgreSQL 17.12
+Generated:   2026-12-03 12:11:59 IST (2026-12-03 06:41:59 UTC)
+
+  server  role_attribute   role_only_on_b              role_only_on_b (group)              ATTRIBUTES    direct                 -- LOGIN=no; SUPERUSER=no; CREATEROLE=no; CREATEDB=no; REPLICATION=no; BYPASSRLS=no; INHERIT=yes; CONNECTION LIMIT=-1; VALID UNTIL=null
+```
 
 ## 10. One database, CSV only
 
