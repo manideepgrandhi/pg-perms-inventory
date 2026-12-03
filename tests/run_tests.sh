@@ -105,7 +105,7 @@ CONF=$ROOT/pg_perms_inventory.conf
 # conf_with NAME KEY=VALUE...: a copy of the shipped settings file with some values changed -> $T/NAME.conf
 conf_with() {
     local n=$1 kv k v; shift; cp "$CONF" "$T/$n.conf"
-    for kv in "$@"; do k=${kv%%=*}; v=${kv#*=}; sed -i "s|^$k = .*|$k = $v|" "$T/$n.conf"; done
+    for kv in "$@"; do k=${kv%%=*}; v=${kv#*=}; sed -i "s|^$k =.*|$k = $v|" "$T/$n.conf"; done
 }
 # list the paths a run printed after "Output (N files):"
 printed_paths() { awk '/^Output \(/ {on=1; next} on && /^  \// {sub(/^  /, ""); print}' "$OUT/$1.out"; }
@@ -468,6 +468,121 @@ run obj_glob --server "$SRV_A" --db orders --object 'public.*' -o "$OUT/obj_glob
 [[ $(rc obj_glob) == 1 ]] && ok || bad "--object public.* is a name, not a pattern (exits 1, no expansion)"
 run obj_nc --server "$SRV_A" --object parked.public.x -o "$OUT/obj_nc"
 [[ $(rc obj_nc) == 1 ]] && grep -q 'could not be checked' "$OUT/obj_nc.err" && ok || bad "an object in a database that cannot be checked exits 1 with the reason" "rc=$(rc obj_nc) $(head -c 200 "$OUT/obj_nc.err")"
+
+echo "== several servers (servers_file), combined report, unreachable server, exit codes 5 / 6"
+printf '# the two test servers\n%s   # A\n\n  %s\n' "$SRV_A" "$SRV_B" >"$T/servers_ok.txt"
+printf '%s\n127.0.0.1:1   # nothing listens here\n%s\n' "$SRV_A" "$SRV_B" >"$T/servers_down.txt"
+printf '127.0.0.1:1\n127.0.0.1:2\n' >"$T/servers_alldown.txt"
+run m_ok --servers-file "$T/servers_ok.txt" --db orders -o "$OUT/m_ok"
+[[ $(rc m_ok) == 0 ]] && ok || bad "two servers from a servers file exit 0" "rc=$(rc m_ok) $(tail -c 300 "$OUT/m_ok.err")"
+mapfile -t PM < <(printed_paths m_ok)
+[[ ${#PM[@]} == 9 ]] && ok || bad "6 per-server files and 3 combined files are printed" "${#PM[@]}: ${PM[*]}"
+allabs=1; for f in "${PM[@]}"; do [[ "$f" == /* && -s "$f" ]] || allabs=0; done
+[[ $allabs == 1 ]] && ok || bad "every printed path is full and exists"
+CSV_MC=$(ls "$OUT"/m_ok/pg_perms_combined_*.csv 2>/dev/null | head -n1); TXT_MC=$(ls "$OUT"/m_ok/pg_perms_combined_*.txt 2>/dev/null | head -n1); HTML_MC=$(ls "$OUT"/m_ok/pg_perms_combined_*.html 2>/dev/null | head -n1)
+jqok "combined CSV: rows of both servers, told apart by the server and port columns" "$CSV_MC" '([.[] | .port | gsub("[^0-9]"; "")] | unique) == ["'"$PORT_A"'","'"$PORT_B"'"] and all(.[]; .server | test("127.0.0.1"))'
+jqok "combined CSV: the other server's own role is there once per server" "$CSV_MC" '[.[] | select(.grantee=="role_only_on_a")] | length > 0' 
+jqok "combined CSV: role_only_on_b only from port $PORT_B" "$CSV_MC" 'all(.[]; .grantee != "role_only_on_b" or (.port | test("'"$PORT_B"'")))'
+n_a=$(csvj "$(ls "$OUT"/m_ok/pg_perms_127-0-0-1-"$PORT_A"_*.csv)" | jq length); n_b=$(csvj "$(ls "$OUT"/m_ok/pg_perms_127-0-0-1-"$PORT_B"_*.csv)" | jq length); n_c=$(csvj "$CSV_MC" | jq length)
+[[ $n_c == $((n_a + n_b)) ]] && ok || bad "the combined CSV holds every row of the per-server CSVs" "$n_a + $n_b != $n_c"
+grep -q '^Servers$' "$TXT_MC" && grep -q "127.0.0.1:$PORT_A  *ok" "$TXT_MC" && grep -q "127.0.0.1:$PORT_B  *ok" "$TXT_MC" && ok || bad "the combined text report has a Servers section with both servers ok"
+grep -q "== 127.0.0.1:$PORT_A orders " "$TXT_MC" && grep -q "== 127.0.0.1:$PORT_B orders " "$TXT_MC" && ok || bad "the combined text report keeps the servers apart (server in front of the database)"
+grep -q 'id="servers"' "$HTML_MC" && ok || bad "the combined HTML has a Servers table"
+[[ "$(head -c 3 "$CSV_MC" | od -An -tx1 | tr -d ' \n')" == efbbbf ]] && ok || bad "the combined CSV has the Excel BOM and no banner line"
+sed -n 1p "$CSV_MC" | grep -q '"server","port","database"' && ok || bad "the combined CSV starts with the header line"
+conf_with m_conf servers_file="$T/servers_ok.txt"
+run m_one --conf "$T/m_conf.conf" --server "$SRV_A" --db orders -o "$OUT/m_one"
+[[ $(rc m_one) == 0 && $(ls "$OUT/m_one" | wc -l) == 3 && -z "$(ls "$OUT"/m_one/*combined* 2>/dev/null)" ]] && ok || bad "--server wins over the servers_file setting (one server, no combined report)" "rc=$(rc m_one)"
+run m_conf --conf "$T/m_conf.conf" --db orders -o "$OUT/m_conf"
+[[ $(rc m_conf) == 0 && -n "$(ls "$OUT"/m_conf/*combined*.csv 2>/dev/null)" ]] && ok || bad "the servers_file setting alone runs several servers" "rc=$(rc m_conf)"
+run m_port --servers-file "$T/servers_ok.txt" --port 5999 --db orders -o "$OUT/m_port"
+[[ $(rc m_port) == 0 ]] && ok || bad "--port does not clash with HOST:PORT lines of a servers file" "rc=$(rc m_port) $(tail -c 200 "$OUT/m_port.err")"
+run m_down --servers-file "$T/servers_down.txt" --db orders -o "$OUT/m_down"
+[[ $(rc m_down) == 6 ]] && ok || bad "an unreachable server: exit 6" "rc=$(rc m_down) $(tail -c 300 "$OUT/m_down.err")"
+TXT_MD=$(ls "$OUT"/m_down/pg_perms_combined_*.txt 2>/dev/null | head -n1); CSV_MD=$(ls "$OUT"/m_down/pg_perms_combined_*.csv 2>/dev/null | head -n1)
+grep -q '127.0.0.1:1  *UNREACHABLE' "$TXT_MD" && ok || bad "the unreachable server is marked in the combined text report"
+grep -q 'UNREACHABLE' "$(ls "$OUT"/m_down/pg_perms_combined_*.html | head -n1)" && ok || bad "the unreachable server is marked in the combined HTML"
+[[ $(ls "$OUT"/m_down/pg_perms_127-0-0-1-*.csv | wc -l) == 2 ]] && ok || bad "the reachable servers still get their own reports"
+jqok "unreachable server: the others' rows are in the combined CSV" "$CSV_MD" '([.[] | .port | gsub("[^0-9]"; "")] | unique) == ["'"$PORT_A"'","'"$PORT_B"'"]'
+grep -q 'could not be read' "$OUT/m_down.err" && grep -q '127.0.0.1:1' "$OUT/m_down.err" && ok || bad "the warning names the server that could not be read"
+run m_alldown --servers-file "$T/servers_alldown.txt" --db orders -o "$OUT/m_alldown"
+[[ $(rc m_alldown) == 6 && -n "$(ls "$OUT"/m_alldown/pg_perms_combined_*.txt 2>/dev/null)" ]] && ok || bad "all servers unreachable: exit 6, combined report still written" "rc=$(rc m_alldown)"
+run m_nc --servers-file "$T/servers_ok.txt" --all-dbs -o "$OUT/m_nc"
+[[ $(rc m_nc) == 5 ]] && ok || bad "several servers, databases not checked: exit 5" "rc=$(rc m_nc)"
+run m_nc6 --servers-file "$T/servers_down.txt" --all-dbs -o "$OUT/m_nc6"
+[[ $(rc m_nc6) == 6 ]] && ok || bad "exit 6 wins over exit 5" "rc=$(rc m_nc6)"
+run m_obj --servers-file "$T/servers_ok.txt" --object orders.public.orders -o "$OUT/m_obj"
+[[ $(rc m_obj) == 0 ]] && jqok "--object over several servers: the object on both" "$(ls "$OUT"/m_obj/pg_perms_combined_*.csv | head -n1)" '([.[] | .port] | unique | length) == 2 and all(.[]; .level != "server")' || bad "--object over a servers file exits 0" "rc=$(rc m_obj) $(tail -c 200 "$OUT/m_obj.err")"
+run m_role --servers-file "$T/servers_ok.txt" --role role_only_on_a --db orders -o "$OUT/m_role"
+[[ $(rc m_role) == 6 ]] && grep -q 'role_only_on_a only' "$(ls "$OUT"/m_role/pg_perms_combined_*.txt | head -n1)" && grep -qi 'FAILED' "$(ls "$OUT"/m_role/pg_perms_combined_*.txt | head -n1)" && ok || bad "a role that exists on one server only: that server is read, the other is marked failed, exit 6" "rc=$(rc m_role)"
+printf 'host one\n' >"$T/servers_space.txt"; printf '127.0.0.1:abc\n' >"$T/servers_badport.txt"; printf '%s\n%s\n' "$SRV_A" "$SRV_A" >"$T/servers_dup.txt"; printf '# nothing\n\n' >"$T/servers_empty.txt"
+for f in space badport dup empty; do
+    run "m_bad_$f" --servers-file "$T/servers_$f.txt" --db orders -o "$OUT/m_bad_$f"
+    [[ $(rc "m_bad_$f") == 2 && ! -e "$OUT/m_bad_$f" ]] && ok || bad "a bad servers file ($f) exits 2 and writes nothing" "rc=$(rc "m_bad_$f") $(head -c 200 "$OUT/m_bad_$f.err")"
+done
+run m_missing --servers-file "$T/no_such_servers.txt" --db orders; [[ $(rc m_missing) == 2 ]] && ok || bad "a missing servers file exits 2"
+run m_both --servers-file "$T/servers_ok.txt" --server "$SRV_A" --db orders; [[ $(rc m_both) == 1 ]] && ok || bad "--server with --servers-file exits 1"
+run m_chk --servers-file "$T/servers_ok.txt" --check-conf
+[[ $(rc m_chk) == 0 ]] && grep -q "Servers (2, from $T/servers_ok.txt): $SRV_A $SRV_B" "$OUT/m_chk.out" && ok || bad "--check-conf lists the servers of the file" "$(tail -n 3 "$OUT/m_chk.out")"
+
+echo "== e-mail (fake sendmail / mailx, no mail leaves the box), exit 7"
+MAILBIN=$T/mailbin; MAILCAP=$T/mailcap; mkdir -p "$MAILBIN" "$MAILCAP"
+printf '#!/bin/sh\ncat >"%s/sendmail.msg"\necho "$*" >"%s/sendmail.args"\n' "$MAILCAP" "$MAILCAP" >"$MAILBIN/sendmail"
+printf '#!/bin/sh\ncat >"%s/mailx.body"\nprintf "%%s\\n" "$@" >"%s/mailx.args"\n' "$MAILCAP" "$MAILCAP" >"$MAILBIN/mailx"
+printf '#!/bin/sh\ncat >/dev/null\necho "relay refused" >&2\nexit 1\n' >"$MAILBIN/sendmail_fail"
+chmod +x "$MAILBIN"/*
+conf_with em email=yes alert_emails="dba@example.com, sec@example.com" alert_from=perms@example.com mail_command="$MAILBIN/sendmail"
+rm -f "$MAILCAP"/*
+run e_ok --conf "$T/em.conf" --server "$SRV_A" --db orders -o "$OUT/e_ok"
+[[ $(rc e_ok) == 0 && -s "$MAILCAP/sendmail.msg" ]] && ok || bad "email = yes: the message goes to sendmail, exit 0" "rc=$(rc e_ok) $(tail -c 300 "$OUT/e_ok.err")"
+grep -q -- '-t -i -f perms@example.com' "$MAILCAP/sendmail.args" && ok || bad "sendmail is called with -t -i -f FROM" "$(cat "$MAILCAP/sendmail.args" 2>/dev/null)"
+python3 - "$MAILCAP/sendmail.msg" "$(newest e_ok csv)" "$(newest e_ok html)" "$(newest e_ok txt)" <<'PYEOF' && ok || bad "the mail has the recipients, a subject with the row count, and the 3 reports attached unchanged"
+import email, sys
+from email import policy
+m = email.message_from_binary_file(open(sys.argv[1], 'rb'), policy=policy.default)
+assert [x.strip() for x in str(m['To']).split(',')] == ['dba@example.com', 'sec@example.com'] and str(m['From']) == 'perms@example.com', (m['To'], m['From'])
+assert 'rows' in m['Subject'] and '127.0.0.1' in m['Subject'], m['Subject']
+body = m.get_body(preferencelist=('plain',)).get_content()
+assert 'Reports:' in body and 'Rows:' in body
+atts = {a.get_filename(): a.get_payload(decode=True) for a in m.iter_attachments()}
+assert len(atts) == 3, list(atts)
+import os
+for f in sys.argv[2:]:
+    assert atts[os.path.basename(f)] == open(f, 'rb').read(), f
+PYEOF
+grep -q -- '-VALUE' "$MAILCAP/sendmail.msg" && bad "no secret value is in the mail" || ok
+rm -f "$MAILCAP"/*
+run e_no --conf "$T/em.conf" --no-email --server "$SRV_A" --db orders -o "$OUT/e_no"
+[[ $(rc e_no) == 0 && ! -e "$MAILCAP/sendmail.msg" ]] && ok || bad "--no-email overrides email = yes" "rc=$(rc e_no)"
+run e_cli --server "$SRV_A" --db orders --email -o "$OUT/e_cli"
+[[ $(rc e_cli) == 2 ]] && grep -q 'alert_emails is empty' "$OUT/e_cli.err" && ok || bad "--email without recipients in the settings exits 2" "rc=$(rc e_cli)"
+conf_with em2 mail_command="$MAILBIN/mailx" alert_emails="dba@example.com, sec@example.com" alert_from=perms@example.com
+rm -f "$MAILCAP"/*
+run e_mailx --conf "$T/em2.conf" --email --server "$SRV_A" --db orders -o "$OUT/e_mailx"
+[[ $(rc e_mailx) == 0 && -s "$MAILCAP/mailx.body" ]] && ok || bad "mailx: the summary goes to mail / mailx as text" "rc=$(rc e_mailx) $(tail -c 300 "$OUT/e_mailx.err")"
+[[ "$(sed -n 1p "$MAILCAP/mailx.args")" == "-s" && "$(sed -n 2p "$MAILCAP/mailx.args")" == *"rows"* && "$(sed -n 3p "$MAILCAP/mailx.args")" == "-r" && "$(sed -n 5p "$MAILCAP/mailx.args")" == "dba@example.com" && "$(sed -n 6p "$MAILCAP/mailx.args")" == "sec@example.com" ]] && ok || bad "mailx is called as: -s SUBJECT -r FROM RECIPIENTS..." "$(tr '\n' '|' <"$MAILCAP/mailx.args")"
+conf_with em3 email=yes alert_emails="dba@example.com" mail_command="$MAILBIN/sendmail_fail"
+run e_fail --conf "$T/em3.conf" --server "$SRV_A" --db orders -o "$OUT/e_fail"
+[[ $(rc e_fail) == 7 && -n "$(newest e_fail csv)" ]] && grep -q 'e-mail NOT sent' "$OUT/e_fail.err" && grep -q 'relay refused' "$OUT/e_fail.err" && ok || bad "a mail program that fails: reports written, warning, exit 7" "rc=$(rc e_fail) $(tail -c 300 "$OUT/e_fail.err")"
+conf_with em4 email=yes alert_emails="dba@example.com" mail_command="$T/no/such/sendmail"
+run e_missing --conf "$T/em4.conf" --server "$SRV_A" --db orders -o "$OUT/e_missing"
+[[ $(rc e_missing) == 7 ]] && ok || bad "a mail program that does not exist: exit 7" "rc=$(rc e_missing)"
+conf_with em5 email=yes alert_emails="dba@example.com" mail_command="$MAILBIN/sendmail_fail"
+run e_7over6 --conf "$T/em5.conf" --servers-file "$T/servers_down.txt" --db orders -o "$OUT/e_7over6"
+[[ $(rc e_7over6) == 7 ]] && ok || bad "exit 7 wins over exit 6" "rc=$(rc e_7over6)"
+conf_with em6 email=yes alert_emails="not an address"
+run e_badaddr --conf "$T/em6.conf" --check-conf; [[ $(rc e_badaddr) == 2 ]] && ok || bad "a bad alert_emails entry exits 2"
+conf_with em7 email=yes alert_emails="a@b.c" alert_from="x y"
+run e_badfrom --conf "$T/em7.conf" --check-conf; [[ $(rc e_badfrom) == 2 ]] && ok || bad "a bad alert_from exits 2"
+conf_with em8 mail_command="sendmail -t"
+run e_badcmd --conf "$T/em8.conf" --check-conf; [[ $(rc e_badcmd) == 2 ]] && ok || bad "a mail_command with arguments exits 2"
+rm -f "$MAILCAP"/*
+conf_with em9 email=yes alert_emails="dba@example.com" mail_command="$MAILBIN/sendmail"
+run e_multi --conf "$T/em9.conf" --servers-file "$T/servers_down.txt" --db orders -o "$OUT/e_multi"
+[[ $(rc e_multi) == 6 ]] && grep -q 'NOT READ' "$MAILCAP/sendmail.msg" && grep -q 'combined' "$MAILCAP/sendmail.msg" && ok || bad "the mail of a several-server run names the server that was not read and the combined report" "rc=$(rc e_multi)"
+rm -f "$MAILCAP"/*
+run e_role --conf "$T/em9.conf" --server "$SRV_A" --db orders --role app_user -o "$OUT/e_role"
+grep -q 'role app_user' "$MAILCAP/sendmail.msg" && ok || bad "the mail says which view it carries"
 
 echo "== optional: the HTML in a real browser"
 PYPW=${PYTHON_PLAYWRIGHT:-python3}

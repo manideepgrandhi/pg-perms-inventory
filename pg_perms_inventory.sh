@@ -3,6 +3,7 @@
 #
 #   ./pg_perms_inventory.sh --server HOST[:PORT] --db NAME     inventory of one database (server level runs once)
 #   ./pg_perms_inventory.sh --server HOST[:PORT] --all-dbs     every database on the server (skips skip_databases)
+#   ./pg_perms_inventory.sh --servers-file FILE --all-dbs      several servers (one HOST[:PORT] per line): one report each, plus a combined one
 #
 # One row per privilege for every role, whether or not it can log in. Levels:
 #   SERVER   role attributes, memberships (admin / inherit / set), predefined roles such as rds_superuser,
@@ -25,11 +26,14 @@
 # Read-only: every query runs in a BEGIN READ ONLY transaction with the statement_timeout from the settings file,
 # reads system catalogs only, and installs nothing on the server.
 # Every setting lives in pg_perms_inventory.conf (next to this script, or --conf FILE). There are no built-in values.
-# Needs: bash 4.4+, psql, jq 1.6+; the AWS CLI only with auth = iam.
+# E-mail (--email, settings alert_emails / alert_from / mail_command): the summary, with the reports attached when sendmail is used.
+# Needs: bash 4.4+, psql, jq 1.6+; the AWS CLI only with auth = iam; sendmail, mail or mailx only for e-mail.
 #
 # Exit codes: 0 ok, 1 usage error (also an unknown role, database, schema or object), 2 settings file problem,
 #             3 cannot connect or query, 4 cannot write output,
-#             5 reports written, but some databases could not be checked (listed as "not checked").
+#             5 reports written, but some databases could not be checked (listed as "not checked"),
+#             6 reports written, but a server could not be read (unreachable, login refused, or the database, role or object asked for is missing there),
+#             7 reports written, but the e-mail could not be sent (7 wins over 6, 6 over 5).
 set -uo pipefail
 set -f   # no file name expansion anywhere: patterns such as pg_* and rds* always stay literal
 
@@ -50,11 +54,15 @@ pg_perms_inventory.sh $SCRIPT_VERSION - read-only permissions inventory for Post
 Usage:
   pg_perms_inventory.sh --server HOST[:PORT] --db NAME [options]
   pg_perms_inventory.sh --server HOST[:PORT] --all-dbs [options]
+  pg_perms_inventory.sh --servers-file FILE --all-dbs [options]
 
 What to inventory (--server needs --db or --all-dbs):
   -s, --server HOST[:PORT] Server host name (cluster endpoint), HOST:PORT, [IPv6]:PORT, or a socket folder starting with /
   -d, --db NAME            Inventory this one database (server-level rows are always included)
   -a, --all-dbs            Inventory every database on the server except skip_databases
+      --servers-file FILE  Several servers: one HOST[:PORT] per line, # starts a comment (setting servers_file). One report per
+                           server plus a combined report; a server that cannot be read is listed as such and the exit code is 6.
+                           Relative paths are relative to the folder you run the script from. Instead of --server.
 
 Views (the same inventory, filtered; the file names say which view):
       --role NAME          Only the rows of this role: its own and inherited ones, at every level
@@ -74,6 +82,10 @@ Settings (each overrides the value in pg_perms_inventory.conf for this run):
       --aws-region NAME    Region for the IAM token
   -o, --output-dir DIR     Folder for the reports
       --formats LIST       csv, html, txt (comma-separated)
+
+E-mail (settings alert_emails, alert_from, mail_command):
+      --email              Send the summary by e-mail when the reports are written (exit 7 if sending fails)
+      --no-email           Do not send, whatever the settings file says
 
 Other:
       --check-conf         Validate the settings and show the values in effect, then stop (no connection)
@@ -142,6 +154,8 @@ need_one_of() { local key=$1; shift; in_list "${CONF[$key]}" "$@" || die 2 "sett
 list_words() { local -a items=(); local x; IFS=, read -r -a items <<<"$1"; for x in "${items[@]}"; do x=$(trim "$x"); [[ -n "$x" ]] && printf '%s\n' "$x"; done; return 0; }
 list_json() { list_words "$1" | jq -R . | jq -sc .; }
 
+# an e-mail address: something@something, no spaces, commas, quotes, angle brackets or semicolons
+ADDR_RE='^[^@[:space:],"'"'"'<>;]+@[^@[:space:],"'"'"'<>;]+$'
 validate_conf() {
     local k
     for k in "${ALLOWED[@]}"; do
@@ -158,7 +172,15 @@ validate_conf() {
     need_one_of owners_once yes no
     need_one_of collapse_same_schema yes no
     need_one_of email yes no
-    [[ "${CONF[email]}" == no ]] || die 2 "setting email = yes: e-mail support is not available in this release (keep email = no)"
+    local addr
+    if [[ "${CONF[email]}" == yes ]]; then
+        [[ -n "$(list_words "${CONF[alert_emails]}")" ]] || die 2 "e-mail is on (email = yes or --email) but alert_emails is empty: list the recipients, comma-separated"
+    fi
+    while IFS= read -r addr; do
+        [[ "$addr" =~ $ADDR_RE ]] || die 2 "setting alert_emails: '$addr' is not an e-mail address"
+    done < <(list_words "${CONF[alert_emails]}")
+    [[ -z "${CONF[alert_from]}" || "${CONF[alert_from]}" =~ $ADDR_RE ]] || die 2 "setting alert_from = '${CONF[alert_from]}': not an e-mail address"
+    [[ -z "${CONF[mail_command]}" || "${CONF[mail_command]}" =~ ^[A-Za-z0-9/._+-]+$ ]] || die 2 "setting mail_command = '${CONF[mail_command]}': give one command name or path (sendmail, mail, mailx), without arguments"
     [[ "${CONF[output_prefix]}" =~ ^[A-Za-z0-9._-]+$ ]] || die 2 "setting output_prefix = '${CONF[output_prefix]}': use letters, digits, dot, underscore and hyphen"
     local f n=0
     while IFS= read -r f; do
@@ -175,6 +197,8 @@ validate_conf() {
 
 # ---------------------------------------------------------------------------- arguments
 SERVER=""; DB=""; ALL_DBS=0; CONF_FILE=""; CHECK_CONF=0
+SERVERS_FILE_MODE=0; MULTI=0
+VIEW_LABEL=""; VIEW_TAG=""
 ROLE=""; WITH_PUBLIC=0; OBJECT_SPEC=""; OBJ_DB=""; OBJ_SCHEMA=""; OBJ_NAME=""
 parse_args() {
     while (( $# )); do
@@ -194,6 +218,9 @@ parse_args() {
             --role)            [[ $# -ge 2 ]] || die 1 "$1 needs a value"; ROLE=$2; [[ -n "$ROLE" ]] || die 1 "--role must not be empty"; shift 2 ;;
             --with-public)     WITH_PUBLIC=1; shift ;;
             --object)          [[ $# -ge 2 ]] || die 1 "$1 needs a value"; OBJECT_SPEC=$2; shift 2 ;;
+            --servers-file)    [[ $# -ge 2 ]] || die 1 "$1 needs a value"; CLI_SET[servers_file]=$2; shift 2 ;;
+            --email)           CLI_SET[email]=yes; shift ;;
+            --no-email)        CLI_SET[email]=no; shift ;;
             --check-conf)      CHECK_CONF=1; shift ;;
             -V|--version)      echo "pg_perms_inventory.sh $SCRIPT_VERSION"; exit 0 ;;
             -h|--help)         usage; exit 0 ;;
@@ -202,6 +229,7 @@ parse_args() {
         esac
     done
     (( ALL_DBS )) && [[ -n "$DB" ]] && die 1 "use --db NAME or --all-dbs, not both"
+    [[ -z "$SERVER" || -z "${CLI_SET[servers_file]:-}" ]] || die 1 "use --server or --servers-file, not both"
     (( WITH_PUBLIC )) && [[ -z "$ROLE" ]] && die 1 "--with-public only makes sense with --role NAME"
     return 0
 }
@@ -248,10 +276,10 @@ split_server() {
 resolve_port() {
     if [[ -n "$SERVER_PORT" ]]; then
         is_port "$SERVER_PORT" || die 1 "--server port '$SERVER_PORT': must be a whole number from 1 to 65535"
-        if [[ -n "${CLI_SET[default_port]:-}" && "${CLI_SET[default_port]}" != "$SERVER_PORT" ]]; then
+        if (( ! SERVERS_FILE_MODE )) && [[ -n "${CLI_SET[default_port]:-}" && "${CLI_SET[default_port]}" != "$SERVER_PORT" ]]; then
             die 1 "--server says port $SERVER_PORT but --port says ${CLI_SET[default_port]}: give the port once"
         fi
-        PORT=$SERVER_PORT; PORT_SRC="--server HOST:PORT"
+        PORT=$SERVER_PORT; PORT_SRC=$([[ $SERVERS_FILE_MODE -eq 1 ]] && echo "the servers file (HOST:PORT)" || echo "--server HOST:PORT")
     elif [[ -n "${CLI_SET[default_port]:-}" ]]; then
         PORT=${CONF[default_port]}; PORT_SRC="--port"
     else
@@ -322,34 +350,28 @@ run_sql() {
 short_reason() { local r=${1#*FATAL:}; r=${r#*ERROR:}; r=${r#psql: error: }; trim "$r"; }
 
 # ---------------------------------------------------------------------------- main
-main() {
-    parse_args "$@"
-    CONF_FILE=${CONF_FILE:-$SCRIPT_DIR/pg_perms_inventory.conf}
-    (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) )) || die 1 "bash 4.4 or newer is required"
-    command -v jq >/dev/null 2>&1 || die 1 "jq is required (jq 1.6 or newer)"
-    load_conf "$CONF_FILE"
-    apply_cli
-    validate_conf
-    [[ -z "$OBJECT_SPEC" ]] || parse_object "$OBJECT_SPEC"
-    [[ -z "$SERVER" ]] || { split_server "$SERVER"; resolve_port; }
-    if (( CHECK_CONF )); then
-        show_conf
-        echo "The configuration is valid."
-        exit 0
+# make_view: VIEW_LABEL (text for the reports) and VIEW_TAG (part of the file names) for --role / --object; empty for the full inventory.
+make_view() {
+    VIEW_LABEL=""; VIEW_TAG=""
+    if [[ -n "$OBJECT_SPEC" ]]; then
+        VIEW_LABEL="reverse lookup of ${OBJ_DB:+$OBJ_DB.}$OBJ_SCHEMA${OBJ_NAME:+.$OBJ_NAME}: every role that can reach it and how"
+        VIEW_TAG="object-${OBJ_DB:+$OBJ_DB-}$OBJ_SCHEMA${OBJ_NAME:+-$OBJ_NAME}"
     fi
-    [[ -n "$SERVER" ]] || die 1 "--server is required (see --help)"
-    if [[ -n "$OBJ_DB" ]]; then
-        [[ -z "$DB" || "$DB" == "$OBJ_DB" ]] || die 1 "--db $DB and --object $OBJECT_SPEC name different databases"
-        (( ALL_DBS )) || DB=$OBJ_DB
+    if [[ -n "$ROLE" ]]; then
+        VIEW_LABEL=${VIEW_LABEL:+$VIEW_LABEL; }"role $ROLE only (its own and inherited rows$([[ $WITH_PUBLIC -eq 1 ]] && echo ', and PUBLIC'))"
+        VIEW_TAG=${VIEW_TAG:+$VIEW_TAG-}"role-$ROLE"
     fi
-    (( ALL_DBS )) || [[ -n "$DB" ]] || die 1 "give --db NAME or --all-dbs (see --help)"
-    command -v psql >/dev/null 2>&1 || die 1 "psql is required"
-    local skip_json; skip_json=$(list_json "${CONF[skip_databases]}")
-    if [[ -n "$DB" ]] && jq -e --arg d "$DB" 'index($d) != null' <<<"$skip_json" >/dev/null; then
-        die 1 "--db $DB is listed in skip_databases in the settings file"
-    fi
-    TMP=$(mktemp -d "${TMPDIR:-/tmp}/pg_perms_inventory.XXXXXX") || die 4 "cannot create a temporary folder"
+    VIEW_TAG=${VIEW_TAG//[^A-Za-z0-9_-]/-}; VIEW_TAG=${VIEW_TAG:0:80}
+}
 
+# run_server SPEC STATE_DIR: one server, start to finish. Always run in a subshell: it ends with exit, and the exit code is the
+# one a single-server run would have (0 ok, 5 some databases not checked, 1 / 3 / 4 failures). It leaves its bundle, its
+# header facts and the paths it wrote in STATE_DIR for the combined report and the e-mail.
+run_server() {
+    local spec=$1 STATE=$2
+    split_server "$spec"; resolve_port
+    TMP="$TMP/work_${STATE##*_}"; mkdir -p -- "$TMP" "$STATE" || die 4 "cannot create a temporary folder"
+    local skip_json; skip_json=$(list_json "${CONF[skip_databases]}")
     local auth_note="${CONF[auth]}"
     if [[ "${CONF[auth]}" == iam ]]; then
         IAM_TOKEN=$(iam_token "$(iam_region)") || exit $?
@@ -449,18 +471,9 @@ main() {
             die 1 "--object $OBJECT_SPEC: $lk_err$hint"
         fi
     fi
-    local view_label="" view_tag=""
-    if [[ -n "$OBJECT_SPEC" ]]; then
-        view_label="reverse lookup of ${OBJ_DB:+$OBJ_DB.}$OBJ_SCHEMA${OBJ_NAME:+.$OBJ_NAME}: every role that can reach it and how"
-        view_tag="object-${OBJ_DB:+$OBJ_DB-}$OBJ_SCHEMA${OBJ_NAME:+-$OBJ_NAME}"
-    fi
-    if [[ -n "$ROLE" ]]; then
-        view_label=${view_label:+$view_label; }"role $ROLE only (its own and inherited rows$([[ $WITH_PUBLIC -eq 1 ]] && echo ', and PUBLIC'))"
-        view_tag=${view_tag:+$view_tag-}"role-$ROLE"
-    fi
-    view_tag=${view_tag//[^A-Za-z0-9_-]/-}; view_tag=${view_tag:0:80}
+    make_view
     local info
-    info=$(jq -nc --arg view "$view_label"  --arg v "$version_short" --arg utc "$utc" --arg scope "$scope_label" --arg ri "${CONF[role_include]}" \
+    info=$(jq -nc --arg view "$VIEW_LABEL"  --arg v "$version_short" --arg utc "$utc" --arg scope "$scope_label" --arg ri "${CONF[role_include]}" \
         --arg re "${CONF[role_exclude]:-(none)}" --arg si "${CONF[schema_include]}" --arg se "${CONF[schema_exclude]:-(none)}" \
         '{view_label: $view, version_short: $v, generated_utc: $utc, scope_label: $scope, role_include: $ri, role_exclude: $re, schema_include: $si, schema_exclude: $se}')
     log_info "roles: $(jq -r '.summary | "\(.roles) (\(.logins) logins, \(.groups) group roles)"' "$TMP/bundle.json"); PUBLIC grants always included"
@@ -473,7 +486,7 @@ main() {
     if [[ "$HOST" == /* ]]; then short=${HOST##*/}; elif [[ "$HOST" =~ ^[0-9.]+$ || "$HOST" == *:* ]]; then short=$HOST; else short=${HOST%%.*}; fi
     short=${short//[^A-Za-z0-9_-]/-}
     [[ "$PORT" == "${CONF[default_port]}" ]] || short="$short-$PORT"
-    base="$outdir/${CONF[output_prefix]}_${short}${view_tag:+_$view_tag}_${stamp}"
+    base="$outdir/${CONF[output_prefix]}_${short}${VIEW_TAG:+_$VIEW_TAG}_${stamp}"
     local -a written=()
     while IFS= read -r fmt; do
         case $fmt in
@@ -483,12 +496,208 @@ main() {
         esac
         written+=("$base.$fmt")
     done < <(list_words "${CONF[output_formats]}")
-    printf 'Output (%d file%s):\n' "${#written[@]}" "$([[ ${#written[@]} -eq 1 ]] || echo s)"
-    printf '  %s\n' "${written[@]}"
+    printf '%s\n' "${written[@]}" >"$STATE/paths"
+    printf '%s\n' "$info" >"$STATE/info.json"
+    cp -- "$TMP/bundle.json" "$STATE/bundle.json"
+    jq -nc --arg v "$version_short" '{version: $v}' >"$STATE/meta.json"
+    if (( ! MULTI )); then
+        printf 'Output (%d file%s):\n' "${#written[@]}" "$([[ ${#written[@]} -eq 1 ]] || echo s)"
+        printf '  %s\n' "${written[@]}"
+    fi
     if [[ "$(jq -r '.summary.not_checked' "$TMP/bundle.json")" != 0 ]]; then
         log_warn "some databases could not be checked: ${nc}"
         exit 5
     fi
+    exit 0
+}
+
+# load_servers FILE: the servers of a servers file, one HOST[:PORT] per line; # starts a comment. Fills SERVER_LIST.
+SERVER_LIST=()
+load_servers() {
+    local f=$1 line n=0 key
+    [[ -r "$f" ]] || die 2 "servers file not found or not readable: $f (setting servers_file or --servers-file)"
+    local -A seen=()
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        n=$((n + 1))
+        line=${line%$'\r'}; line=${line%%#*}; line=$(trim "$line")
+        [[ -n "$line" ]] || continue
+        [[ "$line" != *[[:space:]]* ]] || die 2 "$f line $n: one server per line, HOST or HOST:PORT (found: $line)"
+        key=$( ( SERVERS_FILE_MODE=1; split_server "$line" >/dev/null 2>&1 && { [[ -z "$SERVER_PORT" ]] || is_port "$SERVER_PORT"; } \
+                 && printf '%s:%s' "$HOST" "${SERVER_PORT:-${CONF[default_port]}}" ) ) || die 2 "$f line $n: '$line' is not HOST or HOST:PORT (port 1 to 65535)"
+        [[ -z "${seen[$key]:-}" ]] || die 2 "$f line $n: $key is listed twice"
+        seen[$key]=1
+        SERVER_LIST+=("$line")
+    done <"$f"
+    (( ${#SERVER_LIST[@]} > 0 )) || die 2 "servers file $f lists no server"
+}
+
+# send_mail SUBJECT BODYFILE ATTACHMENT...: e-mail through sendmail (MIME, with the attachments) or mail / mailx (text only).
+# Returns 0 when the mail program accepted the message, 1 otherwise with $MAIL_ERR set. Needs no network of its own.
+MAIL_ERR=""
+send_mail() {
+    local subject=$1 bodyfile=$2 cmd cmdpath kind to_list from
+    shift 2
+    to_list=$(list_words "${CONF[alert_emails]}" | paste -sd, -)
+    from=${CONF[alert_from]}
+    cmd=${CONF[mail_command]}
+    if [[ -z "$cmd" ]]; then
+        for cmd in sendmail /usr/sbin/sendmail /usr/lib/sendmail mail mailx; do command -v "$cmd" >/dev/null 2>&1 && break; cmd=""; done
+        [[ -n "$cmd" ]] || { MAIL_ERR="no mail program found (looked for sendmail, mail, mailx); set mail_command in the settings file"; return 1; }
+    fi
+    cmdpath=$(command -v "$cmd" 2>/dev/null) || { MAIL_ERR="mail_command '$cmd' is not an executable command"; return 1; }
+    case $(basename -- "$cmdpath") in sendmail*) kind=sendmail ;; *) kind=mail ;; esac
+    local -a rcpt=()
+    mapfile -t rcpt < <(list_words "${CONF[alert_emails]}")
+    if [[ $kind == sendmail ]]; then
+        local boundary="pgperms-$$-$RANDOM" f
+        {
+            [[ -z "$from" ]] || printf 'From: %s\n' "$from"
+            printf 'To: %s\nSubject: %s\nMIME-Version: 1.0\nContent-Type: multipart/mixed; boundary="%s"\n\n' "$to_list" "$subject" "$boundary"
+            printf -- '--%s\nContent-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: 8bit\n\n' "$boundary"
+            cat -- "$bodyfile"
+            for f in "$@"; do
+                printf -- '\n--%s\nContent-Type: application/octet-stream; name="%s"\nContent-Transfer-Encoding: base64\nContent-Disposition: attachment; filename="%s"\n\n' "$boundary" "$(basename -- "$f")" "$(basename -- "$f")"
+                base64 -- "$f"
+            done
+            printf -- '\n--%s--\n' "$boundary"
+        } >"$TMP/mail.msg"
+        local -a sargs=(-t -i); [[ -z "$from" ]] || sargs+=(-f "$from")
+        "$cmdpath" "${sargs[@]}" <"$TMP/mail.msg" >"$TMP/mail.out" 2>&1 || { MAIL_ERR="$cmd failed: $(head -n1 "$TMP/mail.out")"; return 1; }
+    else
+        local -a margs=(-s "$subject"); [[ -z "$from" ]] || margs+=(-r "$from")
+        "$cmdpath" "${margs[@]}" "${rcpt[@]}" <"$bodyfile" >"$TMP/mail.out" 2>&1 || { MAIL_ERR="$cmd failed: $(head -n1 "$TMP/mail.out")"; return 1; }
+    fi
+}
+
+main() {
+    parse_args "$@"
+    CONF_FILE=${CONF_FILE:-$SCRIPT_DIR/pg_perms_inventory.conf}
+    (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) )) || die 1 "bash 4.4 or newer is required"
+    command -v jq >/dev/null 2>&1 || die 1 "jq is required (jq 1.6 or newer)"
+    load_conf "$CONF_FILE"
+    apply_cli
+    validate_conf
+    [[ -z "$OBJECT_SPEC" ]] || parse_object "$OBJECT_SPEC"
+    # --server wins over the servers_file setting; --servers-file on the command line replaces --server's absence
+    local multi=0
+    if [[ -z "$SERVER" && -n "${CONF[servers_file]}" ]]; then multi=1; SERVERS_FILE_MODE=1; load_servers "${CONF[servers_file]}"; fi
+    [[ -z "$SERVER" ]] || { split_server "$SERVER"; resolve_port; }
+    if (( CHECK_CONF )); then
+        show_conf
+        (( multi )) && printf 'Servers (%d, from %s): %s\n' "${#SERVER_LIST[@]}" "${CONF[servers_file]}" "${SERVER_LIST[*]}"
+        echo "The configuration is valid."
+        exit 0
+    fi
+    [[ -n "$SERVER" || $multi -eq 1 ]] || die 1 "--server or --servers-file is required (see --help)"
+    if [[ -n "$OBJ_DB" ]]; then
+        [[ -z "$DB" || "$DB" == "$OBJ_DB" ]] || die 1 "--db $DB and --object $OBJECT_SPEC name different databases"
+        (( ALL_DBS )) || DB=$OBJ_DB
+    fi
+    (( ALL_DBS )) || [[ -n "$DB" ]] || die 1 "give --db NAME or --all-dbs (see --help)"
+    command -v psql >/dev/null 2>&1 || die 1 "psql is required"
+    local skip_json; skip_json=$(list_json "${CONF[skip_databases]}")
+    if [[ -n "$DB" ]] && jq -e --arg d "$DB" 'index($d) != null' <<<"$skip_json" >/dev/null; then
+        die 1 "--db $DB is listed in skip_databases in the settings file"
+    fi
+    TMP=$(mktemp -d "${TMPDIR:-/tmp}/pg_perms_inventory.XXXXXX") || die 4 "cannot create a temporary folder"
+    MULTI=$multi
+    (( multi )) || SERVER_LIST=("$SERVER")
+
+    # ---- one run per server, each in its own subshell: a server that fails is marked, the others go on
+    local i=0 rc spec state reason worst=0 unreachable=0 entries=() all_paths=()
+    for spec in "${SERVER_LIST[@]}"; do
+        i=$((i + 1)); state="$TMP/state_$i"; mkdir -p -- "$state"
+        if (( multi )); then
+            log_info "---- server $i of ${#SERVER_LIST[@]}: $spec"
+            ( run_server "$spec" "$state" ) 2>"$state/err"; rc=$?
+            cat -- "$state/err" >&2
+        else
+            ( run_server "$spec" "$state" ); rc=$?
+            (( rc == 0 || rc == 5 )) || exit "$rc"
+        fi
+        if (( rc == 0 || rc == 5 )); then
+            (( rc == 5 )) && (( worst < 5 )) && worst=5
+            mapfile -t -O "${#all_paths[@]}" all_paths <"$state/paths"
+            jq -nc --arg label "$spec" --slurpfile b "$state/bundle.json" --slurpfile m "$state/meta.json" \
+                '{label: $label, status: "ok", reason: "", version: $m[0].version, bundle: $b[0]}' >"$state/entry.json"
+        else
+            (( rc == 4 )) && exit 4
+            unreachable=$((unreachable + 1)); worst=6
+            reason=$(grep -h '^pg_perms_inventory.sh:' "$state/err" | tail -n1); reason=${reason#pg_perms_inventory.sh: }
+            reason=${reason:-the run ended with exit code $rc}
+            jq -nc --arg label "$spec" --arg reason "$reason" --arg st "$([[ $rc == 3 ]] && echo unreachable || echo failed)" \
+                '{label: $label, status: $st, reason: $reason, version: "", bundle: null}' >"$state/entry.json"
+            log_warn "server $spec could not be read (exit code $rc): $reason"
+        fi
+        entries+=("$state/entry.json")
+    done
+
+    # ---- the combined report, when there are several servers
+    local summary_json
+    if (( multi )); then
+        local outdir stamp base fmt info
+        make_view
+        outdir=${CONF[output_dir]}; mkdir -p -- "$outdir" || die 4 "cannot create the output folder $outdir"
+        outdir=$(cd -- "$outdir" && pwd -P) || die 4 "cannot open the output folder ${CONF[output_dir]}"
+        stamp=$(date '+%Y%m%d_%H%M%S'); base="$outdir/${CONF[output_prefix]}_combined_${stamp}"
+        jq -s --argjson view false -f "$LIBDIR/combine.jq" "${entries[@]}" >"$TMP/combined.json" 2>"$TMP/out.err" || die 3 "could not build the combined report: $(head -n1 "$TMP/out.err")"
+        jq -s --argjson view true -f "$LIBDIR/combine.jq" "${entries[@]}" >"$TMP/combined_view.json" 2>"$TMP/out.err" || die 3 "could not build the combined report: $(head -n1 "$TMP/out.err")"
+        info=$(jq -c --arg ri "${CONF[role_include]}" --arg re "${CONF[role_exclude]:-(none)}" --arg si "${CONF[schema_include]}" --arg se "${CONF[schema_exclude]:-(none)}" \
+            --arg utc "$(date -u '+%Y-%m-%d %H:%M:%S UTC')" --arg view "$VIEW_LABEL" \
+            '{view_label: $view, version_short: "several servers (see Servers)", generated_utc: $utc,
+              scope_label: "\(.servers | length) servers, \(.summary.checked) of \(.summary.databases) databases checked",
+              role_include: $ri, role_exclude: $re, schema_include: $si, schema_exclude: $se}' "$TMP/combined.json")
+        local -a written=()
+        while IFS= read -r fmt; do
+            case $fmt in
+                csv)  { printf '\357\273\277'; jq -r -f "$LIBDIR/csv.jq" "$TMP/combined.json"; } >"$base.csv" 2>"$TMP/out.err" || die 4 "cannot write $base.csv: $(head -n1 "$TMP/out.err")" ;;
+                html) jq -r --argjson info "$info" --rawfile css "$LIBDIR/report.css" --rawfile js "$LIBDIR/report.js" -f "$LIBDIR/html.jq" "$TMP/combined_view.json" >"$base.html" 2>"$TMP/out.err" || die 4 "cannot write $base.html: $(head -n1 "$TMP/out.err")" ;;
+                txt)  jq -r --argjson info "$info" -f "$LIBDIR/txt.jq" "$TMP/combined_view.json" >"$base.txt" 2>"$TMP/out.err" || die 4 "cannot write $base.txt: $(head -n1 "$TMP/out.err")" ;;
+            esac
+            written+=("$base.$fmt")
+        done < <(list_words "${CONF[output_formats]}")
+        summary_json=$(jq -c '.summary' "$TMP/combined.json")
+        printf 'Output (%d per-server file%s, %d combined):\n' "${#all_paths[@]}" "$([[ ${#all_paths[@]} -eq 1 ]] || echo s)" "${#written[@]}"
+        printf '  %s\n' "${all_paths[@]}" "${written[@]}"
+        log_info "servers: $(( ${#SERVER_LIST[@]} - unreachable )) read, $unreachable not read; rows $(jq -r '.rows' <<<"$summary_json"); combined report written"
+        (( unreachable == 0 )) || log_warn "$unreachable of ${#SERVER_LIST[@]} servers could not be read: $(jq -r '[.servers[] | select(.status != "ok") | "\(.label) (\(.reason))"] | join("; ")' "$TMP/combined.json")"
+        all_paths=("${written[@]}")
+    else
+        summary_json=$(jq -c '.summary' "$TMP/state_1/bundle.json")
+        (( $(jq -r '.not_checked' <<<"$summary_json") == 0 )) || worst=5
+    fi
+
+    # ---- e-mail
+    if [[ "${CONF[email]}" == yes ]]; then
+        local subject bodyfile="$TMP/mail.body"
+        subject="[pg-perms-inventory] $(if (( multi )); then echo "${#SERVER_LIST[@]} servers"; else echo "$SERVER"; fi): $(jq -r '.rows' <<<"$summary_json") rows"
+        subject=${subject//[$'\r\n']/ }
+        (( worst == 5 )) && subject="$subject, some databases not checked"
+        (( unreachable > 0 )) && subject="$subject, $unreachable server(s) not read"
+        {
+            echo "PostgreSQL permissions inventory"
+            if (( multi )); then
+                echo "Servers:     ${SERVER_LIST[*]}"
+                jq -r '.servers[] | "  \(.label): \(if .status == "ok" then "read, \(.rows) rows, \(.not_checked) of \(.databases) databases not checked" else "NOT READ - \(.reason)" end)"' "$TMP/combined.json"
+            else
+                echo "Server:      $SERVER"
+            fi
+            jq -r '"Rows:        \(.rows) (server \(.server_rows), database \(.database_rows), schema \(.schema_rows), object \(.object_rows), default \(.default_rows), fdw \(.fdw_rows))\nNeed SET ROLE: \(.needs_set_role)\nDatabases:   \(.checked) of \(.databases) checked"' <<<"$summary_json"
+            [[ -z "$ROLE$OBJECT_SPEC" ]] || echo "View:        ${OBJECT_SPEC:+object $OBJECT_SPEC }${ROLE:+role $ROLE}"
+            echo
+            echo "Reports:"; printf '  %s\n' "${all_paths[@]}"
+            echo; echo "Sent by pg_perms_inventory.sh $SCRIPT_VERSION (read-only inventory; no password or secret value is in the reports)."
+        } >"$bodyfile"
+        if send_mail "$subject" "$bodyfile" "${all_paths[@]}"; then
+            log_info "e-mail sent to ${CONF[alert_emails]}"
+        else
+            log_warn "e-mail NOT sent: $MAIL_ERR"
+            exit 7
+        fi
+    fi
+
+    if (( worst == 6 )); then log_warn "exit code 6: at least one server could not be read"; exit 6; fi
+    if (( worst == 5 )); then exit 5; fi
     exit 0
 }
 

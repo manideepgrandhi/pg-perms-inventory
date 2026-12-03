@@ -11,7 +11,7 @@ def opt($v; $l): "<option value=\"\($v | e)\">\($l | e)</option>";
 | $b.rows as $rows
 | ($rows | map(select(.grantee != "") | .grantee) | unique) as $roles
 | (["server", "database", "schema", "object", "default", "fdw"] as $lorder | ($rows | map(.level) | unique) | sort_by(. as $l | ($lorder | index($l)) // 9)) as $levels
-| ($b.databases | map(.name)) as $dbnames
+| ($rows | map(.database) | reduce .[] as $x ([]; if index($x) then . else . + [$x] end)) as $dbnames
 | (($b.databases | map(select(.checked | not) | .name)) | join(", ")) as $nc_names
 | ($b.databases | map(
     "<tr class=\"dbpick\" data-pick=\"\(.name | e)\" tabindex=\"0\"><td>\(.name | e)</td><td>\(.owner | e)</td><td class=\"wrap\">\(.connect_label | e)</td><td>"
@@ -32,7 +32,7 @@ def opt($v; $l): "<option value=\"\($v | e)\">\($l | e)</option>";
 <head>
 <meta charset=\"utf-8\">
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
-<title>\("PostgreSQL permissions inventory - \($b.meta.host):\($b.meta.port) - \($b.meta.collected_at)" | e)</title>
+<title>\("PostgreSQL permissions inventory - \($b.meta.label // "\($b.meta.host):\($b.meta.port)") - \($b.meta.collected_at)" | e)</title>
 <style>
 \($css)
 </style>
@@ -41,7 +41,7 @@ def opt($v; $l): "<option value=\"\($v | e)\">\($l | e)</option>";
 <header>
   <div>
     <h1>PostgreSQL permissions inventory</h1>
-    <p>Generated \($b.meta.collected_at | e) &middot; \($info.generated_utc | e) &middot; \("\($b.meta.host):\($b.meta.port)" | e) &middot; \($info.version_short | e) &middot; \($info.scope_label | e)\(if $info.view_label != "" then " &middot; <strong>View: " + ($info.view_label | e) + "</strong>" else "" end) &middot; read-only transaction, statement_timeout=\($b.meta.statement_timeout | e) &middot; role include: \($info.role_include | e) &middot; role exclude: \($info.role_exclude | e) (memberships in excluded roles are still listed) &middot; schema include: \($info.schema_include | e) &middot; schema exclude: \($info.schema_exclude | e)</p>
+    <p>Generated \($b.meta.collected_at | e) &middot; \($info.generated_utc | e) &middot; \($b.meta.label // "\($b.meta.host):\($b.meta.port)" | e) &middot; \($info.version_short | e) &middot; \($info.scope_label | e)\(if $info.view_label != "" then " &middot; <strong>View: " + ($info.view_label | e) + "</strong>" else "" end) &middot; read-only transaction, statement_timeout=\($b.meta.statement_timeout | e) &middot; role include: \($info.role_include | e) &middot; role exclude: \($info.role_exclude | e) (memberships in excluded roles are still listed) &middot; schema include: \($info.schema_include | e) &middot; schema exclude: \($info.schema_exclude | e)</p>
   </div>
   <div class=\"theme\" role=\"group\" aria-label=\"Theme\">
     <button type=\"button\" data-theme-btn=\"auto\" aria-pressed=\"true\">Auto</button>
@@ -59,6 +59,16 @@ def opt($v; $l): "<option value=\"\($v | e)\">\($l | e)</option>";
     </table>
   </div>
 
+\(if $b.servers then
+"  <h2 id=\"servers\">Servers <span class=\"count\">\($b.servers | length)</span></h2>
+  <div class=\"twrap\">
+    <table class=\"dblist\">
+      <thead><tr><th>Server</th><th>Status</th><th>PostgreSQL</th><th>Rows</th><th>Note</th></tr></thead>
+      <tbody>" + ($b.servers | map("<tr><td>\(.label | e)</td><td>" + (if .status == "ok" then "<span class=\"pill yes\">Read</span>" else "<span class=\"pill set\">\(.status | ascii_upcase | e)</span>" end)
+        + "</td><td>\(.version | e)</td><td>\(.rows | e)</td><td class=\"wrap\">" + ((if .status == "ok" then (if .not_checked > 0 then "\(.not_checked) of \(.databases) databases not checked" else "" end) else .reason end) | e) + "</td></tr>") | join("")) + "</tbody>
+    </table>
+  </div>
+" else "" end)
   <div class=\"cards\" style=\"margin-top:14px\">\(
     card($s.databases; "Databases"; "\($s.checked) checked, \($s.not_checked) not checked"; "c-tot")
     + card($s.roles; "Roles"; "\($s.logins) logins, \($s.groups) group roles"; "c-tot")
@@ -80,7 +90,7 @@ def opt($v; $l): "<option value=\"\($v | e)\">\($l | e)</option>";
     <label for=\"f-level\">Level</label>
     <select id=\"f-level\" aria-label=\"Filter by level\"><option value=\"\">All levels</option>\($levels | map(opt(.; .)) | join(""))</select>
     <label for=\"f-db\">Database</label>
-    <select id=\"f-db\" aria-label=\"Filter by database\"><option value=\"\">All databases</option>\(opt("(server)"; "(server)"))\($dbnames | map(opt(.; .)) | join(""))</select>
+    <select id=\"f-db\" aria-label=\"Filter by database\"><option value=\"\">All databases</option>\($dbnames | map(opt(.; .)) | join(""))</select>
     <label for=\"f-text\">Text</label>
     <input type=\"search\" id=\"f-text\" placeholder=\"Search privilege, object, path…\" aria-label=\"Filter by text\">
     <span id=\"shown\"></span>
