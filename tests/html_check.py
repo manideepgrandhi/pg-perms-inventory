@@ -27,9 +27,16 @@ with sync_playwright() as p:
         fails.append(f"billing filter shows {n_billing} of {total}")
     pg.locator('tr.dbpick[data-pick="billing"]').click()
     expect("a second click clears the filter", rows(), total)
-    pg.select_option("#f-level", "server");   n_server = rows()
-    pg.select_option("#f-level", "database"); n_db = rows()
-    expect("server + database rows add up", n_server + n_db, total)
+    levels = pg.eval_on_selector_all("#f-level option", "els => els.map(e => e.value)")
+    expect("level filter options", levels, ["", "server", "database", "schema", "object", "default", "fdw"])
+    seen = 0
+    for lv in levels[1:]:
+        pg.select_option("#f-level", lv)
+        n = rows()
+        if n == 0:
+            fails.append(f"level {lv} shows no rows")
+        seen += n
+    expect("the levels add up to all rows", seen, total)
     pg.select_option("#f-level", "")
     pg.select_option("#f-role", "report_user")
     if not 0 < rows() < total:

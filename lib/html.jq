@@ -10,7 +10,7 @@ def opt($v; $l): "<option value=\"\($v | e)\">\($l | e)</option>";
 | $b.summary as $s
 | $b.rows as $rows
 | ($rows | map(select(.grantee != "") | .grantee) | unique) as $roles
-| ($rows | map(.level) | unique) as $levels
+| (["server", "database", "schema", "object", "default", "fdw"] as $lorder | ($rows | map(.level) | unique) | sort_by(. as $l | ($lorder | index($l)) // 9)) as $levels
 | ($b.databases | map(.name)) as $dbnames
 | (($b.databases | map(select(.checked | not) | .name)) | join(", ")) as $nc_names
 | ($b.databases | map(
@@ -51,7 +51,7 @@ def opt($v; $l): "<option value=\"\($v | e)\">\($l | e)</option>";
 </header>
 <main>
   <h2 id=\"databases\">Databases <span class=\"count\">\($s.databases)</span></h2>
-  <p class=\"desc\">Click a database to filter the privilege table (click again to clear). Owners, superusers and members of full-access roles are listed once per database, not on every object. PUBLIC grants are always shown.</p>
+  <p class=\"desc\">Click a database to filter the privilege table (click again to clear). Owners, superusers and members of full-access roles are listed once per database or schema, not on every object. PUBLIC grants are always shown.</p>
   <div class=\"twrap\">
     <table class=\"dblist\">
       <thead><tr><th>Database</th><th>Owner</th><th>Who can CONNECT</th><th>Roles with access</th><th>Status</th></tr></thead>
@@ -65,10 +65,14 @@ def opt($v; $l): "<option value=\"\($v | e)\">\($l | e)</option>";
     + card($s.rows; "Privilege rows"; "grouped by role, object and access path"; "c-tot")
     + card($s.server_rows; "Server"; "attributes, memberships, settings, tablespaces, parameters"; "c-info")
     + card($s.database_rows; "Database"; "owner, CONNECT / CREATE / TEMP, full access"; "c-info")
+    + card($s.schema_rows; "Schema"; "owner, USAGE / CREATE, PUBLIC"; "c-info")
+    + card($s.object_rows; "Object"; "tables, views, sequences, functions, types, columns, row security"; "c-info")
+    + card($s.default_rows; "Default"; "ALTER DEFAULT PRIVILEGES"; "c-info")
+    + card($s.fdw_rows; "Foreign data"; "wrappers, servers, user mappings, foreign tables"; "c-info")
     + card($s.needs_set_role; "Need SET ROLE"; "held through a membership, not effective until SET ROLE"; "c-warn")
     + card($s.not_checked; "Not checked"; (if $s.not_checked > 0 then $nc_names else "every database could be checked" end); (if $s.not_checked > 0 then "c-warn" else "c-info" end))
   )</div>
-  <p class=\"hint\">Each row is one privilege set for one grantee on one object through one access path (direct, a group chain, or PUBLIC). Privileges held through a membership are marked <strong>Effective = no</strong> and <strong>Needs SET ROLE = yes</strong> when the role does not inherit them. Role-setting values that match mask_patterns are masked. A database marked Not checked could not be connected to by the audit login; its owner and CONNECT privileges still come from the server-wide list.</p>
+  <p class=\"hint\">Each row is one privilege set for one grantee on one object through one access path (direct, a group chain, or PUBLIC). Privileges held through a membership are marked <strong>Effective = no</strong> and <strong>Needs SET ROLE = yes</strong> when the role does not inherit them. A role with the same privileges on every table (view, sequence, ...) of a schema has one row, \"all tables (N)\", with the names in the notes. Role-setting and foreign-data option values that match mask_patterns, and user-mapping passwords, are masked. A database marked Not checked could not be connected to by the audit login; its owner and CONNECT privileges still come from the server-wide list.</p>
 
   <div class=\"toolbar\">
     <label for=\"f-role\">Role</label>

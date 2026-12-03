@@ -35,7 +35,7 @@ for tool in psql jq python3 openssl; do command -v "$tool" >/dev/null || { echo 
 T=$(mktemp -d "${TMPDIR:-/tmp}/pg_perms_test.XXXXXX")
 OUT=$T/out; WORK=$T/work; mkdir -p "$OUT" "$WORK"
 # decoy files: if a pattern such as pg_* or rds* were expanded by the shell, these names would leak into the report
-touch "$WORK/pg_decoy.txt" "$WORK/rds_decoy.txt" "$WORK/rdsadmin" "$WORK/app_decoy.txt"
+touch "$WORK/pg_decoy.txt" "$WORK/rds_decoy.txt" "$WORK/rdsadmin" "$WORK/app_decoy.txt" "$WORK/reporting_decoy.txt" "$WORK/public"
 stop_servers() {
     "$BINDIR_A/pg_ctl" -D "$T/data_a" -m immediate stop >/dev/null 2>&1 || true
     "$BINDIR_B/pg_ctl" -D "$T/data_b" -m immediate stop >/dev/null 2>&1 || true
@@ -155,8 +155,9 @@ case "$CSV_A" in *"127-0-0-1-$PORT_A"*) ok ;; *) bad "the file name carries the 
 head -n1 "$CSV_A" | grep -q '^.\?"server","port","database","level"' && ok || bad "CSV header starts with server, port, database, level"
 ! grep -qi 'region' "$CSV_A" && ok || bad "no region noise in the CSV"
 jqok "every CSV row names the port" "$CSV_A" "all(.[]; .port == \"=\\\"$PORT_A\\\"\")"
-jqok "CSV has server and database level rows" "$CSV_A" '(map(.level) | unique) == ["database","server"]'
-jqok "a role ATTRIBUTES row per listed role" "$CSV_A" '[.[] | select(.privilege=="ATTRIBUTES")] | length == 19'
+jqok "CSV has every level" "$CSV_A" '(map(.level) | unique) == ["database","default","fdw","object","schema","server"]'
+N_ROLES=$(psql -X -At -h "$T/sock_a" -p "$PORT_A" -U postgres -d postgres -c "SELECT count(*) FROM pg_roles WHERE rolname !~ '^(rds|pg_)'")
+jqok "a role ATTRIBUTES row per listed role ($N_ROLES)" "$CSV_A" "[.[] | select(.privilege==\"ATTRIBUTES\")] | length == $N_ROLES"
 jqok "rds* and pg_* roles are not listed as grantees" "$CSV_A" 'all(.[]; (.grantee | test("^(=\"|)(rds|pg_)") | not))'
 jqok "rdsadmin never appears as a grantee" "$CSV_A" 'all(.[]; .grantee != "rdsadmin")'
 jqok "the rds_superuser membership is still shown on the member" "$CSV_A" 'any(.[]; .object_type=="role_membership" and .object=="rds_superuser" and .grantee=="dba_manideep")'
@@ -166,14 +167,14 @@ jqok "a masked role setting shows ********" "$CSV_A" 'any(.[]; .object=="app.api
 jqok "an unmasked role setting shows its value" "$CSV_A" 'any(.[]; .object=="work_mem" and .grantee=="etl_svc" and (.notes|test("value=128MB")))'
 jqok "a database-only setting names its database" "$CSV_A" 'any(.[]; .object=="search_path" and .database=="orders" and (.notes|test("applies only in database orders")))'
 jqok "CONNECT and TEMP are grouped on one row" "$CSV_A" 'any(.[]; .database=="billing" and .grantee=="app_rw" and .access_path=="direct" and .privilege=="CONNECT, TEMP")'
-jqok "the database owner is listed once per database" "$CSV_A" '[.[] | select(.database=="orders" and .privilege=="OWNER")] | length == 1'
+jqok "the database owner is listed once per database" "$CSV_A" '[.[] | select(.database=="orders" and .level=="database" and .privilege=="OWNER")] | length == 1'
 jqok "PUBLIC is shown" "$CSV_A" 'any(.[]; .database=="orders" and .grantee=="PUBLIC" and .privilege=="CONNECT, TEMP")'
-jqok "billing has no PUBLIC row" "$CSV_A" 'all(.[]; (.database=="billing" and .grantee=="PUBLIC") | not)'
+jqok "billing has no PUBLIC row on the database" "$CSV_A" 'all(.[]; (.database=="billing" and .level=="database" and .grantee=="PUBLIC") | not)'
 jqok "an owner-role member gets ALL once, with its chain" "$CSV_A" 'any(.[]; .database=="orders" and .grantee=="app_user" and .privilege=="ALL" and .access_path=="app_user → app_rw → app_owner")'
 jqok "a member of rds_superuser has full access" "$CSV_A" 'any(.[]; .database=="orders" and .grantee=="dba_manideep" and .privilege=="ALL" and .access_path=="dba_manideep → rds_superuser")'
 jqok "a NOINHERIT member is not effective and needs SET ROLE" "$CSV_A" 'any(.[]; .database=="billing" and .grantee=="report_user" and .effective=="no" and .needs_set_role=="yes" and .access_path=="report_user → app_ro")'
 jqok "databases not connectable are marked NOT CHECKED" "$CSV_A" '[.[] | select(.notes|test("NOT CHECKED")) | .database] | unique == ["parked","reporting"]'
-jqok "checked databases are not marked" "$CSV_A" 'all(.[]; (.database | IN("orders","billing","postgres")) | if . then true else true end)'
+jqok "only the databases that were not checked are marked" "$CSV_A" 'all(.[]; (.notes | test("NOT CHECKED")) == (.database | IN("parked","reporting")))'
 jqok "the reason for not checked is given" "$CSV_A" 'any(.[]; .database=="reporting" and (.notes|test("permission denied")))'
 jqok "this server's own role is listed" "$CSV_A" 'any(.[]; .grantee=="role_only_on_a")'
 jqok "no role of the other server" "$CSV_A" 'all(.[]; .grantee != "role_only_on_b")'
@@ -195,7 +196,8 @@ grep -q '"=""0123"""' "$CSV_A" && ok || bad "a name that looks like a number kee
 # secrets, decoys, hostile names in every output
 for f in "$CSV_A" "$HTML_A" "$TXT_A" "$OUT/a.out" "$OUT/a.err"; do
     b=${f##*/}
-    ! grep -q -e 's3cr3t-token-VALUE' -e 'hunter2-VALUE' "$f" && ok || bad "masked setting values must not appear ($b)"
+    ! grep -q -e '-VALUE' "$f" && ok || bad "no secret value (role setting, option, user mapping password) may appear ($b)"
+    ! grep -q -e 'billing_etl' -e 'ro_remote' "$f" && ok || bad "the remote user of a user mapping the login cannot read must not appear ($b)"
     ! grep -q -e "$PW_A" -e "$PW_B" "$f" && ok || bad "the login password must not appear ($b)"
     ! grep -q -e 'pg_decoy.txt' -e 'rds_decoy.txt' -e 'app_decoy.txt' "$f" && ok || bad "file names from the working folder must not leak into the output: a * pattern was expanded ($b)"
 done
@@ -209,6 +211,105 @@ grep -q 'Not checked' "$HTML_A" && ok || bad "HTML marks the databases that were
 ! grep -qE '(src|href)="https?://' "$HTML_A" && ok || bad "HTML is self-contained (no external files)"
 grep -q 'Roles:' "$TXT_A" && grep -q 'NOT CHECKED' "$TXT_A" && ok || bad "TXT has the scope and the not-checked marker"
 mapfile -t TXTLONG < <(awk 'length($0) > 0' "$TXT_A" | head -3); [[ ${#TXTLONG[@]} -ge 1 ]] && ok || bad "TXT is not empty"
+
+echo "== schema level"
+jqok "schema: every schema of orders has an OWNER row, once" "$CSV_A" '[.[] | select(.database=="orders" and .level=="schema" and .privilege=="OWNER")] | length == 5'
+jqok "schema: reporting is owned by app_owner" "$CSV_A" 'any(.[]; .level=="schema" and .database=="orders" and .object=="reporting" and .grantee=="app_owner" and .privilege=="OWNER")'
+jqok "schema: USAGE and CREATE are grouped on one row" "$CSV_A" 'any(.[]; .level=="schema" and .object=="reporting" and .grantee=="app_rw" and .access_path=="direct" and .privilege=="CREATE, USAGE")'
+jqok "schema: members of the owner role get ALL once, with the chain" "$CSV_A" 'any(.[]; .level=="schema" and .database=="orders" and .object=="reporting" and .grantee=="app_user" and .privilege=="ALL" and .access_path=="app_user → app_rw → app_owner")'
+jqok "schema: a NOINHERIT member is not effective and needs SET ROLE" "$CSV_A" 'any(.[]; .level=="schema" and .object=="reporting" and .grantee=="report_user" and .effective=="no" and .needs_set_role=="yes" and .access_path=="report_user → app_ro")'
+jqok "schema: PUBLIC is shown on public" "$CSV_A" 'any(.[]; .level=="schema" and .database=="orders" and .object=="public" and .grantee=="PUBLIC" and (.privilege|test("USAGE")))'
+jqok "schema: pg_catalog and information_schema are left out" "$CSV_A" 'all(.[]; (.schema | IN("pg_catalog","information_schema","pg_toast")) | not)'
+if (( MAJOR_A >= 15 )); then
+    jqok "PG15+: the public schema is shown as owned by the database owner" "$CSV_A" 'any(.[]; .level=="schema" and .database=="orders" and .object=="public" and .grantee=="app_owner" and .privilege=="OWNER" and (.notes|test("pg_database_owner")))'
+fi
+conf_with sx schema_exclude='pg_catalog,information_schema,pg_toast,scratch_tmp'
+run sx --conf "$T/sx.conf" --server "$SRV_A" --db orders -o "$OUT/sx"; CSV_SX=$(newest sx csv)
+jqok "schema_exclude removes the schema and its objects" "$CSV_SX" 'all(.[]; .schema != "scratch_tmp" and .object != "scratch_tmp")'
+jqok "schema_exclude: the schema is in the default report" "$CSV_A" 'any(.[]; .schema == "scratch_tmp")'
+conf_with si schema_include='report*,public'
+run si --conf "$T/si.conf" --server "$SRV_A" --db orders -o "$OUT/si"; CSV_SI=$(newest si csv)
+jqok "schema_include report*,public: those schemas only (the pattern is not expanded to file names)" "$CSV_SI" '([.[] | select(.level=="schema") | .object] | unique) == ["public","reporting"]'
+jqok "schema_include: nothing from other schemas" "$CSV_SI" 'all(.[]; (.schema | IN("", "public", "reporting")))'
+
+echo "== object level"
+jqok "tables: the same privileges on every table are one collapsed row, names in the notes" "$CSV_A" 'any(.[]; .database=="orders" and .object_type=="table" and .schema=="public" and .object=="all tables (3)" and .grantee=="app_rw" and .privilege=="SELECT, INSERT, UPDATE, DELETE" and (.notes|test("customers, order_items, orders")))'
+jqok "tables: app_ro SELECT is collapsed too" "$CSV_A" 'any(.[]; .object=="all tables (3)" and .grantee=="app_ro" and .privilege=="SELECT" and .access_path=="direct")'
+jqok "tables: a member through a group gets the collapsed row with its chain" "$CSV_A" 'any(.[]; .object=="all tables (3)" and .grantee=="app_user" and .access_path=="app_user → app_rw")'
+jqok "tables: privileges that differ between tables are listed table by table" "$CSV_A" 'any(.[]; .object_type=="table" and .object=="orders" and .grantee=="etl_svc" and .privilege=="SELECT, INSERT, UPDATE, DELETE") and any(.[]; .object_type=="table" and .object=="customers" and .grantee=="etl_svc" and .privilege=="SELECT, INSERT, UPDATE") and all(.[]; (.object=="all tables (3)" and .grantee=="etl_svc" and .access_path=="direct") | not)'
+jqok "tables: a direct grant for a login role is listed" "$CSV_A" 'any(.[]; .object_type=="table" and .object=="orders" and .grantee=="app_user" and .access_path=="direct" and .privilege=="SELECT")'
+jqok "tables: a NOINHERIT member is not effective and needs SET ROLE" "$CSV_A" 'any(.[]; .object=="all tables (3)" and .grantee=="report_user" and .effective=="no" and .needs_set_role=="yes")'
+jqok "sequences: collapsed, USAGE, SELECT, UPDATE" "$CSV_A" 'any(.[]; .object_type=="sequence" and .object=="all sequences (3)" and .grantee=="app_rw" and .privilege=="USAGE, SELECT, UPDATE")'
+jqok "functions: collapsed for the role that holds EXECUTE on both" "$CSV_A" 'any(.[]; .object_type=="function" and .object=="all functions (2)" and .grantee=="app_rw" and .privilege=="EXECUTE")'
+jqok "functions: PUBLIC EXECUTE only on the function that keeps the default" "$CSV_A" '[.[] | select(.level=="object" and .object_type=="function" and .grantee=="PUBLIC" and .database=="orders")] | map(.object) == ["get_customer(integer)"]'
+jqok "procedures are listed with their own type" "$CSV_A" 'any(.[]; .object_type=="procedure" and .object=="refresh_reporting()" and .grantee=="etl_svc" and .privilege=="EXECUTE")'
+jqok "views and materialized views" "$CSV_A" 'any(.[]; .object_type=="view" and .object=="daily_sales" and .grantee=="app_ro") and any(.[]; .object_type=="matview" and .object=="monthly_sales" and .grantee=="app_ro")'
+jqok "types and domains: PUBLIC USAGE collapsed" "$CSV_A" 'any(.[]; .object_type=="type" and .object=="all types (2)" and .grantee=="PUBLIC" and .privilege=="USAGE" and .access_path=="PUBLIC")'
+jqok "languages are listed once, collapsed" "$CSV_A" 'any(.[]; .database=="orders" and .object_type=="language" and .grantee=="PUBLIC")'
+jqok "column-level grants fill the column field" "$CSV_A" 'any(.[]; .object_type=="column" and .object=="customers" and .column=="ssn" and .grantee=="dba_manideep" and .privilege=="SELECT")'
+jqok "column-level grants of another column are separate" "$CSV_A" 'any(.[]; .object_type=="column" and .column=="name" and .grantee=="etl_svc" and .privilege=="UPDATE")'
+jqok "row security: policy name, command, enabled" "$CSV_A" 'any(.[]; .object_type=="rls_policy" and .object=="customers" and .grantee=="app_rw" and (.notes|test("policy customers_by_tenant")) and (.notes|test("RLS enabled")) and (.notes|test("not forced")))'
+jqok "row security: forced and restrictive" "$CSV_A" 'any(.[]; .object_type=="rls_policy" and .object=="orders" and .grantee=="app_rw" and .privilege=="UPDATE" and (.notes|test("restrictive")) and (.notes|test("forced: the table owner is subject")))'
+jqok "row security: a policy for PUBLIC" "$CSV_A" 'any(.[]; .object_type=="rls_policy" and .object=="orders" and .grantee=="PUBLIC" and .privilege=="SELECT" and .access_path=="PUBLIC")'
+jqok "row security: members of the policy role are listed with the chain" "$CSV_A" 'any(.[]; .object_type=="rls_policy" and .object=="customers" and .grantee=="app_user" and .access_path=="app_user → app_rw")'
+jqok "owners_once: the owner of the objects of a schema once, with a count" "$CSV_A" '[.[] | select(.database=="orders" and .object_type=="owned_objects" and .schema=="public" and .grantee=="app_owner" and .privilege=="OWNER")] | length == 1 and (.[0].object=="all objects owned by app_owner (11)") and (.[0].notes|test("3 tables"))'
+jqok "owners_once: no OWNER row on single objects" "$CSV_A" 'all(.[]; (.level=="object" and .privilege=="OWNER" and .object_type != "owned_objects") | not)'
+jqok "owners_once: members of the owner role get ALL once per schema" "$CSV_A" 'any(.[]; .object_type=="owned_objects" and .schema=="public" and .grantee=="app_user" and .privilege=="ALL" and .access_path=="app_user → app_rw → app_owner")'
+jqok "owners_once: the owner's own grants are not repeated on each object" "$CSV_A" 'all(.[]; (.level=="object" and .grantee=="app_owner" and .object_type != "owned_objects" and .object_type != "language") | not)'
+jqok "hostile object names are carried as text" "$CSV_A" 'any(.[]; .object_type=="table" and .object=="<i>t</i>" and .grantee=="app_ro")'
+grep -q '"=""=odd"""' "$CSV_A" && ok || bad "a schema name starting with = is protected in the CSV"
+grep -q '&lt;i&gt;t&lt;/i&gt;' "$HTML_A" && ! grep -q '<i>t</i>' "$HTML_A" && ok || bad "a table name containing HTML is escaped in the HTML"
+jqok "billing: its own schema and collapsed tables" "$CSV_A" 'any(.[]; .database=="billing" and .object_type=="table" and .object=="all tables (2)" and .grantee=="billing_rw") and any(.[]; .database=="billing" and .object_type=="table" and .object=="invoice" and .grantee=="billing_ro")'
+# shellcheck disable=SC2016  # $nc is a jq variable
+jqok "databases not checked have no schema or object rows" "$CSV_A" 'all(.[]; (.database | IN("parked","reporting")) as $nc | ($nc and (.level | IN("schema","object","default","fdw"))) | not)'
+# settings that change the object rows
+conf_with nocollapse collapse_same_schema=no
+run nocollapse --conf "$T/nocollapse.conf" --server "$SRV_A" --db orders -o "$OUT/nocollapse"; CSV_NC=$(newest nocollapse csv)
+jqok "collapse_same_schema = no: no collapsed rows" "$CSV_NC" 'all(.[]; (.object | test("^all (tables|views|sequences|functions|types|languages) \\(")) | not)'
+jqok "collapse_same_schema = no: app_rw on each of the three tables" "$CSV_NC" '[.[] | select(.level=="object" and .object_type=="table" and .schema=="public" and .grantee=="app_rw" and .access_path=="direct")] | length == 3'
+conf_with maxnames collapse_names_max=2
+run maxnames --conf "$T/maxnames.conf" --server "$SRV_A" --db orders -o "$OUT/maxnames"; CSV_MN=$(newest maxnames csv)
+jqok "collapse_names_max = 2: the notes cut the names" "$CSV_MN" 'any(.[]; .object=="all tables (3)" and (.notes|test("customers, order_items, \\.\\.\\. and 1 more")))'
+run c_names0 --conf "$T/maxnames.conf" --check-conf --server "$SRV_A" --db orders; [[ $(rc c_names0) == 0 ]] && ok || bad "collapse_names_max = 2 is valid"
+conf_with names0 collapse_names_max=0
+run c_names00 --conf "$T/names0.conf" --check-conf; [[ $(rc c_names00) == 2 ]] && ok || bad "collapse_names_max = 0 exits 2"
+conf_with oonce owners_once=no
+run oo_no --conf "$T/oonce.conf" --server "$SRV_A" --db orders -o "$OUT/oo_no"; CSV_OON=$(newest oo_no csv)
+jqok "owners_once = no: no owned_objects summary" "$CSV_OON" 'all(.[]; .object_type != "owned_objects")'
+jqok "owners_once = no: the owner's grants on a table are listed" "$CSV_OON" 'any(.[]; .object_type=="table" and .object=="all tables (3)" and .grantee=="app_owner" and (.privilege|test("SELECT")))'
+
+echo "== default privileges"
+jqok "default: per creating role, schema and object type" "$CSV_A" 'any(.[]; .level=="default" and .object_type=="table" and .schema=="public" and .object=="(default)" and .grantee=="app_rw" and .privilege=="SELECT, INSERT, UPDATE, DELETE" and (.notes|test("created by app_owner")))'
+jqok "default: sequences and another schema" "$CSV_A" 'any(.[]; .level=="default" and .object_type=="sequence" and .grantee=="app_rw") and any(.[]; .level=="default" and .object_type=="table" and .schema=="reporting" and .grantee=="app_ro" and .privilege=="SELECT")'
+jqok "default: a global default that revokes the PUBLIC default is shown" "$CSV_A" 'any(.[]; .level=="default" and .object_type=="function" and .schema=="" and .grantee=="PUBLIC" and .privilege=="NONE" and (.notes|test("global default")))'
+jqok "default: the creating role is not repeated as a grantee" "$CSV_A" 'all(.[]; (.level=="default" and .grantee=="app_owner") | not)'
+jqok "default: group chains are not expanded" "$CSV_A" 'all(.[]; (.level=="default" and .access_path != "direct" and .access_path != "PUBLIC") | not)'
+
+echo "== foreign data"
+jqok "fdw: wrapper USAGE (grantable) and its owner" "$CSV_A" 'any(.[]; .level=="fdw" and .object_type=="foreign_data_wrapper" and .object=="postgres_fdw" and .grantee=="app_owner" and .privilege=="USAGE" and .grantable=="yes") and any(.[]; .object_type=="foreign_data_wrapper" and .object=="postgres_fdw" and .grantee=="postgres" and .privilege=="OWNER")'
+jqok "fdw: foreign server with owner, USAGE and options" "$CSV_A" 'any(.[]; .object_type=="foreign_server" and .object=="billing_prd" and .grantee=="app_owner" and .privilege=="OWNER" and (.notes|test("host=billing.internal"))) and any(.[]; .object_type=="foreign_server" and .object=="billing_prd" and .grantee=="app_rw" and .privilege=="USAGE")'
+jqok "fdw: the login's own USAGE on the server" "$CSV_A" 'any(.[]; .object_type=="foreign_server" and .object=="billing_prd" and .grantee=="secaudit_ro" and .privilege=="USAGE")'
+jqok "fdw: secret-looking wrapper and server options are masked" "$CSV_A" 'any(.[]; .object=="legacy_fdw" and (.notes|test("api_key=\\*{8}"))) and any(.[]; .object=="legacy_srv" and .object_type=="foreign_server" and (.notes|test("sslkey=\\*{8}")) and (.notes|test("type=rest")))'
+jqok "fdw: user mapping the login cannot read: hidden" "$CSV_A" 'any(.[]; .object_type=="user_mapping" and .object=="billing_prd" and .grantee=="etl_svc" and .privilege=="USER MAPPING" and (.notes|test("hidden \\(needs owner or superuser\\)")))'
+jqok "fdw: a PUBLIC user mapping the login cannot read: hidden" "$CSV_A" 'any(.[]; .object_type=="user_mapping" and .object=="legacy_srv" and .grantee=="PUBLIC" and .access_path=="PUBLIC" and (.notes|test("hidden")))'
+jqok "fdw: the login's own mapping shows the remote user and a masked password" "$CSV_A" 'any(.[]; .object_type=="user_mapping" and .grantee=="secaudit_ro" and (.notes|test("remote_user=self_remote")) and (.notes|test("password=\\*{8}")))'
+jqok "fdw: foreign table with its server and remote name" "$CSV_A" 'any(.[]; .level=="fdw" and .object_type=="foreign_table" and .schema=="warehouse" and .object=="billing_customers" and .grantee=="etl_svc" and .privilege=="SELECT" and (.notes|test("server billing_prd; remote schema billing, table customers")))'
+jqok "fdw: the owner of a foreign table" "$CSV_A" 'any(.[]; .object_type=="foreign_table" and .object=="billing_customers" and .grantee=="app_owner" and .privilege=="OWNER")'
+echo "== a superuser reads the user-mapping options; they stay masked"
+PGPASSFILE=/nonexistent PGPASSWORD=$PW_A run su --server "$SRV_A" --db orders -u secaudit_super -o "$OUT/su"
+[[ $(rc su) == 0 ]] && ok || bad "a superuser login can run the inventory" "rc=$(rc su) $(head -c 300 "$OUT/su.err")"
+CSV_SU=$(newest su csv)
+jqok "superuser: the remote user of the mapping is shown" "$CSV_SU" 'any(.[]; .object_type=="user_mapping" and .grantee=="etl_svc" and (.notes|test("remote_user=billing_etl"))) and any(.[]; .object_type=="user_mapping" and .grantee=="PUBLIC" and (.notes|test("remote_user=ro_remote")))'
+jqok "superuser: the password option is masked" "$CSV_SU" 'any(.[]; .object_type=="user_mapping" and .grantee=="etl_svc" and (.notes|test("password=\\*{8}")))'
+for f in "$CSV_SU" "$(newest su html)" "$(newest su txt)" "$OUT/su.out" "$OUT/su.err"; do
+    ! grep -q -e '-VALUE' "$f" && ok || bad "superuser run: no secret value in $(basename "$f")"
+done
+conf_with maskoff mask_patterns=nomatch
+PGPASSFILE=/nonexistent PGPASSWORD=$PW_A run maskoff --conf "$T/maskoff.conf" --server "$SRV_A" --db orders -u secaudit_super -o "$OUT/maskoff"
+CSV_MO=$(newest maskoff csv)
+jqok "mask_patterns is honored: a secret-looking option is shown when no pattern matches" "$CSV_MO" 'any(.[]; .object=="legacy_fdw" and (.notes|test("api_key=wrapper-key-VALUE")))'
+jqok "user mapping passwords are masked even when no pattern matches" "$CSV_MO" 'any(.[]; .object_type=="user_mapping" and .grantee=="etl_svc" and (.notes|test("password=\\*{8}")))'
+! grep -q -e 'fdw-pw-VALUE' -e 'public-map-pw-VALUE' -e 'self-pw-VALUE' "$CSV_MO" "$(newest maskoff html)" "$(newest maskoff txt)" && ok || bad "a user mapping password never appears, whatever mask_patterns says"
 
 echo "== read-only proof from the server log of A"
 LOG_A=$T/server_a.log
@@ -260,16 +361,16 @@ run notchk --server "$SRV_A" --db reporting -o "$OUT/notchk"
 [[ $(rc notchk) == 5 ]] && ok || bad "--db reporting (no CONNECT) exits 5" "rc=$(rc notchk)"
 run parked --server "$SRV_A" --db parked -o "$OUT/parked"
 [[ $(rc parked) == 5 ]] && grep -q 'datallowconn' "$(newest parked txt)" && ok || bad "--db parked: not checked because connections are off"
-# a plain login (member of nothing) must give the same rows as the audit login
+# a plain login (member of nothing) must give the same rows as the audit login (user mappings differ: each login sees only its own options)
 PGPASSFILE=/nonexistent PGPASSWORD=x run plain --server "$SRV_A" --db orders -u app_user -o "$OUT/plain"
 [[ $(rc plain) == 0 ]] && ok || bad "a plain login can run the inventory" "rc=$(rc plain) $(head -c 300 "$OUT/plain.err")"
-strip() { csvj "$1" | jq -c 'map(del(.collected_at)) | sort_by(.level, .database, .object_type, .object, .grantee, .privilege, .access_path)'; }
+strip() { csvj "$1" | jq -c 'map(select(.object_type != "user_mapping") | del(.collected_at)) | sort_by(.level, .database, .object_type, .object, .grantee, .privilege, .access_path)'; }
 [[ "$(strip "$CSV_ONE")" == "$(strip "$(newest plain csv)")" ]] && ok || bad "a plain login sees the same privileges as the audit login (pg_read_all_settings is not needed in this release)"
 
 echo "== settings that change the report"
 conf_with noonce owners_once=no
 run noonce --conf "$T/noonce.conf" --server "$SRV_A" --db orders -o "$OUT/noonce"; CSV_N=$(newest noonce csv)
-jqok "owners_once = no: no ALL summary rows" "$CSV_N" 'all(.[]; .privilege != "ALL")'
+jqok "owners_once = no: no ALL summary rows" "$CSV_N" 'all(.[]; (.privilege == "ALL" and .object_type != "rls_policy") | not)'
 jqok "owners_once = no: the owner's own grants are listed" "$CSV_N" 'any(.[]; .database=="orders" and .grantee=="app_owner" and .privilege=="CONNECT, CREATE, TEMP")'
 conf_with roles role_include='app_*,billing_*' role_exclude='app_ro,*_owner'
 run roles --conf "$T/roles.conf" --server "$SRV_A" --db orders -o "$OUT/roles"; CSV_R=$(newest roles csv)
