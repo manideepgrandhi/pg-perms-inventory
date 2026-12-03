@@ -1,6 +1,6 @@
 # Examples
 
-Real output from the test fixture: two throw-away servers on 127.0.0.1 (ports 55432 and 55433), PostgreSQL 17, with simulated `rdsadmin` / `rds_superuser`, schemas, tables, policies, default privileges, a postgres_fdw server, a NOINHERIT chain and predefined data roles. Host, role and object names are fake. File paths are shown as if the script lives in `/home/dba/pg-perms-inventory`. The files these examples came from are in [samples/](samples/); the older `pg_perms_*_20261203_121159.*` set there comes from before the effective-access, `--role`, `--object` and several-server features.
+Real output from the test fixture: two throw-away servers on 127.0.0.1 (ports 55432 and 55433), PostgreSQL 17, with simulated `rdsadmin` / `rds_superuser`, schemas, tables, policies, default privileges, a postgres_fdw server, a NOINHERIT chain and predefined data roles. Host, role and object names are fake. File paths are shown as if the script lives in `/home/dba/pg-perms-inventory`. The files these examples came from are in [samples/](samples/): the `*_20261203_125758*` full inventory, the `--role` and `--object` views, and the combined several-server report.
 
 In the text report each line is `level  object type  object  grantee  privilege  access path`, then the notes after `--`. The excerpts below keep only the lines that show the point; no line is edited.
 

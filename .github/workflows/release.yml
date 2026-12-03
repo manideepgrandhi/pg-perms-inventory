@@ -1,0 +1,50 @@
+name: release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to (re)build the release for, e.g. v1.0.0'
+        required: true
+# least privilege: read-only by default, write only for the job that publishes
+permissions:
+  contents: read
+jobs:
+  zip:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      # pinned to a full commit SHA (tags are mutable); bump SHA and comment together
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - name: Build pg-perms-inventory.zip (runtime files only)
+        run: |
+          set -euo pipefail
+          D=dist/pg-perms-inventory; mkdir -p "$D"
+          # runtime only: no samples/, tests/, whats-new/, .github/
+          for f in pg_perms_inventory.sh lib README.md EXAMPLES.md CHANGELOG.md pg_perms_inventory.conf LICENSE; do
+            [ -e "$f" ] && cp -a "$f" "$D/"
+          done
+          chmod +x "$D"/*.sh
+          cd dist && zip -rqX pg-perms-inventory.zip pg-perms-inventory
+          unzip -Z pg-perms-inventory.zip
+          ! unzip -Z1 pg-perms-inventory.zip | grep -E '/(docs|samples|tests|whats-new|\.github)/'
+          sha256sum pg-perms-inventory.zip > pg-perms-inventory.zip.sha256
+          sha256sum -c pg-perms-inventory.zip.sha256
+          unzip -q pg-perms-inventory.zip -d check
+          ./check/pg-perms-inventory/pg_perms_inventory.sh --version
+          ./check/pg-perms-inventory/pg_perms_inventory.sh --check-conf >/dev/null
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/pg-perms-inventory.zip dist/pg-perms-inventory.zip.sha256 --clobber
+          else
+            gh release create "$TAG" dist/pg-perms-inventory.zip dist/pg-perms-inventory.zip.sha256 --title "$TAG" --notes "pg-perms-inventory $TAG. CloudShell: curl -fsSLO https://github.com/${{ github.repository }}/releases/latest/download/pg-perms-inventory.zip && curl -fsSLO https://github.com/${{ github.repository }}/releases/latest/download/pg-perms-inventory.zip.sha256 && sha256sum -c pg-perms-inventory.zip.sha256 && unzip -oq pg-perms-inventory.zip && cd pg-perms-inventory"
+          fi

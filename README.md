@@ -2,7 +2,7 @@
 
 `pg_perms_inventory.sh` is a **read-only** permissions inventory for PostgreSQL and Aurora / RDS PostgreSQL. It lists what each role can do, whether or not the role can log in, and writes an Excel-safe CSV, a self-contained HTML report and a text report. It prints the full path of every file it wrote.
 
-**Version 0.1.0.** Six levels (server, database, schema, object, default privileges, foreign data); effective access with group chains (`app_user → app_rw → app_owner`) resolved for every level, including NOINHERIT and the predefined data roles; `--role` and `--object` views; several servers in one run with a combined report; e-mail; CI.
+**Version 1.0.0.** Six levels (server, database, schema, object, default privileges, foreign data); effective access with group chains (`app_user → app_rw → app_owner`) resolved for every level, including NOINHERIT and the predefined data roles; `--role` and `--object` views; several servers in one run with a combined report; e-mail; CI.
 
 ![HTML report, light theme: database list, summary cards, filters and the privilege table](samples/report-light.png)
 
@@ -17,7 +17,7 @@ The views: one role (`--role app_user`), who can reach one object (`--object ord
 ![HTML report: who can reach orders.public.orders](samples/report-object-lookup.png)
 ![HTML report: three servers, one unreachable](samples/report-multi-server.png)
 
-Sample output from the test fixture (fake roles, including some with hostile names on purpose) is in [samples/](samples/). The newest set (`*_20261203_125758*` full inventory, `*role-app_user*`, `*object-orders-public-orders*`, `*object-orders-public-customers*`, `pg_perms_combined_*`) shows every feature; older files in that folder are earlier runs. Commands with real output are in [EXAMPLES.md](EXAMPLES.md). What changed is in [CHANGELOG.md](CHANGELOG.md).
+Sample output from the test fixture (fake roles, including some with hostile names on purpose) is in [samples/](samples/): the `*_20261203_125758*` full inventory, the `--role` and `--object` views, the combined several-server report, and the screenshots (`report-light.png`, `report-dark.png`, `report-light-objects.png`, `report-role.png`, `report-object-lookup.png`, `report-multi-server.png`). Commands with real output are in [EXAMPLES.md](EXAMPLES.md). What changed in each release is in [CHANGELOG.md](CHANGELOG.md), and on the [What's new](https://manideepgrandhi.github.io/pg-perms-inventory/) page after this release is published.
 
 ## What it lists
 
