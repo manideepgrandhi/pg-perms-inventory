@@ -1,6 +1,7 @@
 # lib/txt.jq - the inventory as an aligned plain-text report (run with jq -r; --argjson info is built by the script).
 def pad($n): tostring | . as $s | if ($s | length) >= $n then $s else $s + (" " * ($n - ($s | length))) end;
 def maxlen(f): (map(f | tostring | length) | max // 0);
+def objname: (if .schema != "" and .level != "schema" then .schema + "." else "" end) + .object + (if .column != "" then " (" + .column + ")" else "" end);
 def who: .grantee + (if .role_can_login == "" then "" else " (" + (if .role_can_login == "yes" then "login" else "group" end) + ")" end);
 
 .databases as $dbs
@@ -27,13 +28,14 @@ def who: .grantee + (if .role_can_login == "" then "" else " (" + (if .role_can_
     | ($order[] | . as $d
         | ($rows | map(select(.database == $d))) as $g
         | select(($g | length) > 0)
+        | ($g | maxlen(.level)) as $wl
         | ($g | maxlen(.object_type)) as $wt
-        | ($g | maxlen(.object)) as $wob
+        | ($g | maxlen(objname)) as $wob
         | ($g | map(who | length) | max) as $wg
         | ($g | maxlen(.privilege)) as $wp
         | ($g | maxlen(.access_path)) as $wa
         | ("== \($d)  (\($g | length) rows) ==",
-           ($g[] | "  " + (.object_type | pad($wt)) + "  " + (.object | pad($wob)) + "  " + (who | pad($wg)) + "  "
+           ($g[] | "  " + (.level | pad($wl)) + "  " + (.object_type | pad($wt)) + "  " + (objname | pad($wob)) + "  " + (who | pad($wg)) + "  "
               + (.privilege | pad($wp)) + "  " + (.access_path | pad($wa))
               + (if .effective == "no" then "  [not effective]" else "" end)
               + (if .needs_set_role == "yes" then "  [needs SET ROLE]" else "" end)

@@ -4,12 +4,17 @@
 #   ./pg_perms_inventory.sh --server HOST[:PORT] --db NAME     inventory of one database (server level runs once)
 #   ./pg_perms_inventory.sh --server HOST[:PORT] --all-dbs     every database on the server (skips skip_databases)
 #
-# One row per privilege for every role, whether or not it can log in. This release covers two levels:
+# One row per privilege for every role, whether or not it can log in. Levels:
 #   SERVER   role attributes, memberships (admin / inherit / set), predefined roles such as rds_superuser,
 #            per-role settings (secret-looking values masked), tablespace privileges, parameter privileges (PostgreSQL 15+)
 #   DATABASE owner, CONNECT / CREATE / TEMP, PUBLIC grants, and who has full access; plus the database list with
 #            status "checked" or "not checked" (no CONNECT, or the connection was refused)
-# Schema, object, default-privilege and foreign-data levels arrive in later releases.
+#   SCHEMA   owner, USAGE / CREATE, PUBLIC (schema_include / schema_exclude pick the schemas)
+#   OBJECT   tables, views, materialized views, sequences, functions, procedures, types and domains, languages,
+#            column-level grants, row-level security policies; same privileges on every table of a schema = one row
+#   DEFAULT  default privileges (ALTER DEFAULT PRIVILEGES): per creating role, schema or global, object type
+#   FDW      foreign data wrappers, foreign servers, user mappings (passwords masked), foreign tables and their server
+# Column, trigger, rule and large-object detail is not covered.
 # Privileges of the same role on the same object through the same access path (direct, a group chain such as
 # app_user -> app_rw -> app_owner, or PUBLIC) are comma-joined on one row.
 # Output: Excel-safe CSV, one HTML page and one text report (settings: output_formats), full paths printed at the end.
@@ -73,7 +78,7 @@ USAGE
 # Every key must be in the conf file. ALLOWED lists them in the order they are shown by --check-conf.
 ALLOWED=(default_port login maintenance_db sslmode connect_timeout statement_timeout auth aws_profile aws_region
     skip_databases role_include role_exclude full_access_roles owners_once
-    schema_include schema_exclude collapse_same_schema mask_patterns
+    schema_include schema_exclude collapse_same_schema collapse_names_max mask_patterns
     output_dir output_prefix output_formats servers_file email alert_emails alert_from mail_command)
 # These may be empty; every other key needs a value.
 MAY_BE_EMPTY=(aws_profile aws_region role_exclude full_access_roles schema_exclude servers_file alert_emails alert_from mail_command)
@@ -132,6 +137,7 @@ validate_conf() {
     done
     need_int default_port 1 65535
     need_int connect_timeout 1 86400
+    need_int collapse_names_max 1 100000
     if [[ ! "${CONF[statement_timeout]}" =~ ^([0-9]+)(ms|s|min)?$ ]] || (( BASH_REMATCH[1] < 1 )); then
         die 2 "setting statement_timeout = '${CONF[statement_timeout]}': use a whole number from 1 with an optional unit ms, s or min (example: 30s)"
     fi
@@ -255,15 +261,16 @@ iam_token() {
     printf '%s' "$tok"
 }
 
-# run_sql DB SQLFILE OUTFILE: run a SQL file in DB, its single output line to OUTFILE. Returns 0, or 1 with $SQL_ERR set.
+# run_sql DB SQLFILE OUTFILE [PSQL ARGS...]: run a SQL file in DB, its single output line to OUTFILE. Returns 0, or 1 with $SQL_ERR set.
 # Connection details travel in PG* variables, never on the command line. The session is read-only before any query runs.
 run_sql() {
     local db=$1 sqlfile=$2 out=$3 rc
+    shift 3
     local -a env=(PGHOST="$HOST" PGPORT="$PORT" PGUSER="${CONF[login]}" PGDATABASE="$db" PGSSLMODE="${CONF[sslmode]}"
         PGCONNECT_TIMEOUT="${CONF[connect_timeout]}" PGAPPNAME=pg_perms_inventory
         PGOPTIONS="-c default_transaction_read_only=on -c statement_timeout=${CONF[statement_timeout]}")
     [[ "${CONF[auth]}" == iam ]] && env+=(PGPASSWORD="$IAM_TOKEN")
-    env "${env[@]}" psql -X -q -At -w -v ON_ERROR_STOP=1 -v "stmt_timeout=${CONF[statement_timeout]}" -f "$sqlfile" >"$out" 2>"$TMP/psql.err"
+    env "${env[@]}" psql -X -q -At -w -v ON_ERROR_STOP=1 -v "stmt_timeout=${CONF[statement_timeout]}" "$@" -f "$sqlfile" >"$out" 2>"$TMP/psql.err"
     rc=$?
     if (( rc != 0 )); then
         SQL_ERR=$(grep -m1 -E '^(psql: error|ERROR|FATAL)' "$TMP/psql.err" || head -n1 "$TMP/psql.err")
@@ -337,29 +344,46 @@ main() {
     fi
     scope_label=$(jq -r 'if length == 1 then "database " + .[0] else "all databases (" + join(", ") + ")" end' <<<"$scope_json")
 
-    # ---- can the login connect to each database? (the facts connection already proved one of them)
-    local status='{}' name reason ok allow
+    # ---- can the login connect to each database? Then read its schemas, objects, default privileges and foreign data
+    local schema_inc schema_exc
+    schema_inc=$(list_json "${CONF[schema_include]}" | jq -c 'include "common"; map(glob2re)' -L "$LIBDIR")
+    schema_exc=$(list_json "${CONF[schema_exclude]}" | jq -c 'include "common"; map(glob2re)' -L "$LIBDIR")
+    local status='{}' name reason ok allow i=0 dbfiles=() dbnames=()
     while IFS= read -r name; do
         ok=true; reason=""
         allow=$(jq -r --arg n "$name" '.databases[] | select(.name == $n) | .allowconn' "$TMP/facts.json")
-        if [[ "$name" == "$facts_db" ]]; then :
-        elif [[ "$allow" != true ]]; then ok=false; reason="the database does not allow connections (datallowconn is off)"
+        if [[ "$allow" != true ]]; then ok=false; reason="the database does not allow connections (datallowconn is off)"
         elif ! run_sql "$name" "$LIBDIR/ping.sql" "$TMP/ping.out"; then ok=false; reason=$(short_reason "$SQL_ERR")
+        else
+            i=$((i + 1))
+            run_sql "$name" "$LIBDIR/dbfacts.sql" "$TMP/db_$i.json" -v "schema_inc=$schema_inc" -v "schema_exc=$schema_exc" \
+                || die 3 "connected to database $name, but could not read its objects as ${CONF[login]}: $SQL_ERR"
+            jq -e 'type == "object" and has("schemas") and has("foreign_tables")' "$TMP/db_$i.json" >/dev/null 2>&1 \
+                || die 3 "unexpected answer from the server for database $name (not the inventory JSON)"
+            dbfiles+=("$TMP/db_$i.json"); dbnames+=("$name")
         fi
         status=$(jq -c --arg n "$name" --argjson ok "$ok" --arg r "$reason" '. + {($n): {checked: $ok, reason: $r}}' <<<"$status")
     done < <(jq -r '.[]' <<<"$scope_json")
+    # one file: {database name: its facts}
+    if (( ${#dbfiles[@]} > 0 )); then
+        jq -n --argjson names "$(printf '%s\n' "${dbnames[@]}" | jq -R . | jq -sc .)" '[inputs] as $a | [range(0; $names | length)] | map({key: $names[.], value: $a[.]}) | from_entries' "${dbfiles[@]}" >"$TMP/dbfacts.json"
+    else
+        echo '{}' >"$TMP/dbfacts.json"
+    fi
     local nc; nc=$(jq -r '[to_entries[] | select(.value.checked | not) | "\(.key) (\(.value.reason))"] | join("; ")' <<<"$status")
     log_info "databases: $(jq -r --argjson s "$status" '[.[] | select($s[.].checked)] | "\(length) checked (\(join(", ")))"' <<<"$scope_json"); not checked: ${nc:-none}"
 
     # ---- build the rows
-    local collected utc stamp owners_once=false
+    local collected utc stamp owners_once=false collapse=false
     collected=$(date '+%Y-%m-%d %H:%M:%S %Z'); utc=$(date -u '+%Y-%m-%d %H:%M:%S UTC'); stamp=$(date '+%Y%m%d_%H%M%S')
     [[ "${CONF[owners_once]}" == yes ]] && owners_once=true
+    [[ "${CONF[collapse_same_schema]}" == yes ]] && collapse=true
     log_info "role filters: include ${CONF[role_include]}; exclude ${CONF[role_exclude]:-(none)}; full access roles: ${CONF[full_access_roles]:-(none)}; owners_once=${CONF[owners_once]}"
-    log_info "schema filters: include ${CONF[schema_include]}; exclude ${CONF[schema_exclude]:-(none)} (used from the schema level on)"
+    log_info "schema filters: include ${CONF[schema_include]}; exclude ${CONF[schema_exclude]:-(none)}; collapse_same_schema=${CONF[collapse_same_schema]}"
     jq --argjson inc "$(list_json "${CONF[role_include]}")" --argjson exc "$(list_json "${CONF[role_exclude]}")" \
        --argjson full "$(list_json "${CONF[full_access_roles]}")" --argjson masks "$(list_json "${CONF[mask_patterns]}")" \
        --argjson scope "$scope_json" --argjson status "$status" --argjson owners_once "$owners_once" \
+       --argjson collapse "$collapse" --argjson names_max "${CONF[collapse_names_max]}" --slurpfile dbf "$TMP/dbfacts.json" -L "$LIBDIR" \
        --arg host "$HOST" --argjson port "$PORT" --arg collected "$collected" \
        -f "$LIBDIR/inventory.jq" "$TMP/facts.json" >"$TMP/bundle.json" 2>"$TMP/jq.err" \
        || die 3 "could not build the inventory: $(head -n1 "$TMP/jq.err")"
@@ -368,7 +392,7 @@ main() {
         --arg re "${CONF[role_exclude]:-(none)}" --arg si "${CONF[schema_include]}" --arg se "${CONF[schema_exclude]:-(none)}" \
         '{version_short: $v, generated_utc: $utc, scope_label: $scope, role_include: $ri, role_exclude: $re, schema_include: $si, schema_exclude: $se}')
     log_info "roles: $(jq -r '.summary | "\(.roles) (\(.logins) logins, \(.groups) group roles)"' "$TMP/bundle.json"); PUBLIC grants always included"
-    log_info "rows: server $(jq -r '.summary.server_rows' "$TMP/bundle.json"), database $(jq -r '.summary.database_rows' "$TMP/bundle.json"); total $(jq -r '.summary.rows' "$TMP/bundle.json") (need SET ROLE: $(jq -r '.summary.needs_set_role' "$TMP/bundle.json")); grouped by role, object and access path"
+    log_info "rows: $(jq -r '.summary | "server \(.server_rows), database \(.database_rows), schema \(.schema_rows), object \(.object_rows), default \(.default_rows), fdw \(.fdw_rows)"' "$TMP/bundle.json"); total $(jq -r '.summary.rows' "$TMP/bundle.json") (need SET ROLE: $(jq -r '.summary.needs_set_role' "$TMP/bundle.json")); grouped by role, object and access path"
 
     # ---- write the files
     local outdir=${CONF[output_dir]} base short fmt

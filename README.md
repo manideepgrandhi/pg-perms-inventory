@@ -2,11 +2,16 @@
 
 `pg_perms_inventory.sh` is a **read-only** permissions inventory for PostgreSQL and Aurora / RDS PostgreSQL. It lists what each role can do, whether or not the role can log in, and writes an Excel-safe CSV, a self-contained HTML report and a text report. It prints the full path of every file it wrote.
 
-**Version 0.1.0 (first release in progress): server level and database level.** Schema, table, column, sequence and function levels come in later pull requests.
+**Version 0.1.0 (first release in progress): server, database, schema, object, default-privilege and foreign-data levels.** Group chains (`app_user → app_rw → app_owner`) are resolved for every level. Several servers in one run, e-mail and CI come in later pull requests.
 
 ![HTML report, light theme: database list, summary cards, filters and the privilege table](samples/report-light.png)
 
-Sample output from the test fixture (fake roles, including some with hostile names on purpose) is in [samples/](samples/). Commands with real output are in [EXAMPLES.md](EXAMPLES.md). What changed is in [CHANGELOG.md](CHANGELOG.md).
+Dark theme, and the same page filtered to database `orders`, level `object` (the collapsed `all tables (3)` rows):
+
+![HTML report, dark theme](samples/report-dark.png)
+![HTML report filtered to the object level of one database](samples/report-light-objects.png)
+
+Sample output from the test fixture (fake roles, including some with hostile names on purpose) is in [samples/](samples/): use the newest `pg_perms_*` files; the older, smaller set is from the first release step. Commands with real output are in [EXAMPLES.md](EXAMPLES.md). What changed is in [CHANGELOG.md](CHANGELOG.md).
 
 ## What it lists (this release)
 
@@ -14,6 +19,19 @@ Sample output from the test fixture (fake roles, including some with hostile nam
 |---|---|
 | **Server** | One `ATTRIBUTES` row per role (login, superuser, createrole, createdb, replication, bypassrls, inherit, connection limit, valid until). Memberships with admin / inherit / set options (PostgreSQL 16 keeps them per grant; 14 and 15 use the member's INHERIT flag). Predefined roles (`pg_read_all_data`, ...) and `rds_superuser` memberships. Per-role settings (`ALTER ROLE ... SET`), with secret-looking values masked. Tablespace privileges. Parameter privileges (`GRANT SET ON PARAMETER`, PostgreSQL 15 and later). |
 | **Database** | `CONNECT`, `CREATE` and `TEMP`, grouped on one row per role and access path. The owner is shown once. `PUBLIC` is shown. Superusers and members of `rds_superuser` are shown once as `ALL`. |
+| **Schema** | Owner once, `USAGE` / `CREATE` grouped, `PUBLIC`, members of the owner role as `ALL` with their chain. `schema_include` / `schema_exclude` pick the schemas. On PostgreSQL 15+ the `public` schema (owned by `pg_database_owner`) is shown as owned by the database owner. |
+| **Object** | Tables (and partitions), views, materialized views, sequences, functions and procedures (with their argument types), types and domains, procedural languages. **Column-level grants** (the `column` field). **Row-level security policies**: policy name, command, roles, permissive / restrictive, `USING` and `WITH CHECK`, and whether RLS is enabled and forced on the table. Objects that belong to an extension are left out. |
+| **Default** | Default privileges (`ALTER DEFAULT PRIVILEGES`), one row per creating role, schema (or global), object type and grantee. A default that revokes the built-in PUBLIC privileges (for example `REVOKE EXECUTE ON FUNCTIONS FROM PUBLIC`) is shown as `PUBLIC  NONE`. Group chains are not expanded: a default is a template for future objects. |
+| **Foreign data** (`fdw`) | Foreign data wrappers (owner, `USAGE`), foreign servers (owner, `USAGE`, options), user mappings (remote user; the password and secret-looking options masked), foreign tables with the server and remote schema / table they point to. |
+
+### Collapsing and owners
+
+* **`collapse_same_schema = yes`**: when a role holds the same privileges (same grantable flag, grantor and access path) on **every** table of a schema, the rows become one: `all tables (N)`, with the table names in the notes (cut after `collapse_names_max` names). It works for each kind separately: tables, views, materialized views, sequences, functions, procedures, types, languages. A role that holds different privileges on different tables is listed table by table.
+* **`owners_once = yes`**: the owner of the objects of a schema is shown once per schema (`all objects owned by app_owner (11)`, privilege `OWNER`, with the counts in the notes), together with the roles that reach the owner through memberships (privilege `ALL`, with the chain). The owner's own grants are not repeated on each object. Superusers and `rds_superuser` members are noted once on the database row, not repeated on schemas or objects. With `owners_once = no` those summary rows are left out and the owner's own grants are listed like any other grant.
+
+### User mappings the login cannot read
+
+PostgreSQL shows the options of a user mapping (remote user, password) only to the mapped role, to the server owner (for `PUBLIC` mappings) and to superusers. For any other audit login the row says `remote_user=hidden (needs owner or superuser)`. When the options can be read, the remote user is shown and the password is `********`: the `password` option is **always** masked, and so is every option whose name matches `mask_patterns`. The same masking applies to foreign server and wrapper options.
 
 Every privilege is shown for **every way a role can hold it**: directly, `PUBLIC`, or through a group chain such as `app_user → app_rw → app_owner`. A chain that passes through a membership without `INHERIT` is marked **Effective = no**, and **Needs SET ROLE = yes** when the role may `SET ROLE` to that group. Privileges of one role on one object through one path are joined on one row (`CONNECT, TEMP`).
 
@@ -84,7 +102,7 @@ GRANT pg_read_all_settings TO secaudit_ro;              -- recommended, see belo
 GRANT CONNECT ON DATABASE orders TO secaudit_ro;
 ```
 
-* **`CONNECT`** on each database you want checked. Without it the database is listed as **Not checked**. The server-level queries run in the `maintenance_db` (default `postgres`), so the login needs `CONNECT` there too (`PUBLIC` has it by default).
+* **`CONNECT`** on each database you want checked. Without it the database is listed as **Not checked**. Schemas, objects, default privileges and foreign data are read through a connection to each database (a second, separate connection per database), with `SELECT`s on the system catalogs only; no `USAGE` on the schemas is needed. The server-level queries run in the `maintenance_db` (default `postgres`), so the login needs `CONNECT` there too (`PUBLIC` has it by default).
 * **`pg_read_all_settings`**: recommended for the whole tool family (the sister tool `pg-security-audit` reads server settings with it) and for the settings checks planned for later releases. **This release does not need it**: the tests run the inventory as a plain login that is a member of nothing and get the same rows. If it is missing the script still runs, and says nothing about it.
 * No superuser, no `rds_superuser`, no write privilege of any kind.
 
@@ -92,7 +110,7 @@ GRANT CONNECT ON DATABASE orders TO secaudit_ro;
 
 * Every query runs in one `BEGIN READ ONLY` transaction (it can change nothing, so the final `COMMIT` has nothing to commit); the session also starts with `default_transaction_read_only = on`.
 * `statement_timeout` (setting) is set inside the transaction, so a slow server cannot hold the audit login for long.
-* The script only runs `SELECT`s against the catalogs (`pg_roles`, `pg_auth_members`, `pg_database`, `pg_tablespace`, `pg_db_role_setting`, `pg_parameter_acl`). It never reads table data.
+* The script only runs `SELECT`s against the catalogs (`pg_roles`, `pg_auth_members`, `pg_database`, `pg_tablespace`, `pg_db_role_setting`, `pg_parameter_acl`, and per database `pg_namespace`, `pg_class`, `pg_attribute`, `pg_proc`, `pg_type`, `pg_language`, `pg_policy`, `pg_default_acl`, `pg_foreign_*`, `pg_user_mappings`). It never reads table data.
 * The test suite reads the server log after a run and fails if the audit login ran anything but reads.
 * Report files are created with mode `600`.
 
@@ -114,9 +132,10 @@ Every setting is in this one file and **every setting must be present**: the scr
 | `role_include` / `role_exclude` | `*` / `rds*,pg_*` | Roles shown as grantees. Memberships in an excluded group (for example `rds_superuser`) are still shown on the member. |
 | `full_access_roles` | `rds_superuser` | Members have full access, like a superuser. Shown once per database. |
 | `owners_once` | `yes` | `yes`: owner, superuser, full-access role members and members of the owner role are shown once as `ALL`. `no`: no `ALL` summary rows; the owner's own grants are listed like any other grant. |
-| `schema_include` / `schema_exclude` | `*` / `pg_catalog,information_schema,pg_toast` | Used from the schema level on (later release). Read and checked now. |
-| `collapse_same_schema` | `yes` | Same, for the table level (later release). |
-| `mask_patterns` | `*password*,*token*,*secret*,*key*` | A role setting whose name matches is shown as `********`. Case ignored. |
+| `schema_include` / `schema_exclude` | `*` / `pg_catalog,information_schema,pg_toast` | Schemas listed at the schema, object and default levels: matching the include list and not the exclude list. Temporary schemas are never listed. |
+| `collapse_same_schema` | `yes` | One `all tables (N)` row when a role holds the same privileges on every table (view, sequence, ...) of a schema. |
+| `collapse_names_max` | `25` | How many names the note of a collapsed row lists before `... and N more`. |
+| `mask_patterns` | `*password*,*token*,*secret*,*key*` | A role setting, or a foreign wrapper / server / user-mapping option, whose name matches is shown as `********`. Case ignored. The user-mapping `password` option is always masked. |
 | `output_dir` | `./reports` | Created when missing. |
 | `output_prefix` | `pg_perms` | Start of every file name. |
 | `output_formats` | `csv,html,txt` | Any of the three. |
@@ -125,7 +144,7 @@ Every setting is in this one file and **every setting must be present**: the scr
 
 ## The reports
 
-**CSV** (`.csv`): one row per role, object and access path. Columns: `server, port, database, level, object_type, schema, object, column, grantee, role_can_login, privilege, grantable, granted_by, access_path, effective, needs_set_role, notes, collected_at`. It is **Excel-safe**: a value that starts with `=`, `+`, `-`, `@`, a tab or a carriage return, or that Excel would turn into a number or a date (`0123`, `1E5`, `2026-01-02`), is written as `="value"`, so Excel shows the text and never runs a formula. A UTF-8 byte-order mark is added so Excel shows the `→` in access paths correctly. There is no region or banner line above the header.
+**CSV** (`.csv`): one row per role, object and access path. `level` is one of `server`, `database`, `schema`, `object`, `default`, `fdw`. Columns: `server, port, database, level, object_type, schema, object, column, grantee, role_can_login, privilege, grantable, granted_by, access_path, effective, needs_set_role, notes, collected_at`. It is **Excel-safe**: a value that starts with `=`, `+`, `-`, `@`, a tab or a carriage return, or that Excel would turn into a number or a date (`0123`, `1E5`, `2026-01-02`), is written as `="value"`, so Excel shows the text and never runs a formula. A UTF-8 byte-order mark is added so Excel shows the `→` in access paths correctly. There is no region or banner line above the header.
 
 **HTML** (`.html`, one file, no external resources): the database list at the top with a status and a click-to-filter row for each database; summary cards; filters for Role, Level, Database and free text; Auto / Light / Dark theme; the server is shown as `host:port`. Names from the server are escaped.
 
@@ -151,7 +170,7 @@ PYTHON_PLAYWRIGHT=/path/to/python CHROME=/usr/bin/google-chrome tests/run_tests.
 shellcheck pg_perms_inventory.sh tests/run_tests.sh
 ```
 
-The suite starts **two throw-away servers on two ports** (default 55432 and 55433, `PG_PORT_A` / `PG_PORT_B`), each with its own password for the same login, SSL on and SCRAM, loads `tests/fixture.sql` (simulated `rdsadmin` / `rds_superuser`, group chains, a NOINHERIT member, databases that cannot be checked, secret-looking role settings, role names that try to break CSV and HTML), and runs the script against both. It checks the CSV, HTML and TXT, masking, Excel-safety, the not-checked databases, the port-specific `.pgpass` and IAM token, that no `*` pattern is ever expanded by the shell (decoy files are in the working folder), and, from the server log, that the audit login only reads. Nothing outside a temporary folder is touched and nothing is installed. There is no CI yet.
+The suite starts **two throw-away servers on two ports** (default 55432 and 55433, `PG_PORT_A` / `PG_PORT_B`), each with its own password for the same login, SSL on and SCRAM, loads `tests/fixture.sql` (simulated `rdsadmin` / `rds_superuser`, group chains, a NOINHERIT member, databases that cannot be checked, secret-looking role settings, role names that try to break CSV and HTML, and in `orders` and `billing`: schemas, tables with the same and with different privileges, a column grant, functions, a procedure, types, row-level security policies, default privileges, a postgres_fdw server with user mappings that carry passwords, and a foreign table), and runs the script against both. It checks the CSV, HTML and TXT, masking, Excel-safety, the not-checked databases, the port-specific `.pgpass` and IAM token, that no `*` pattern is ever expanded by the shell (decoy files are in the working folder), that user-mapping options are hidden from a login that may not read them and masked for a superuser that may, and, from the server log, that the audit login only reads. Nothing outside a temporary folder is touched and nothing is installed. There is no CI yet.
 
 ## License
 
