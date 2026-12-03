@@ -4,8 +4,14 @@ def maxlen(f): (map(f | tostring | length) | max // 0);
 def objname: (if .schema != "" and .level != "schema" then .schema + "." else "" end) + .object + (if .column != "" then " (" + .column + ")" else "" end);
 def who: .grantee + (if .role_can_login == "" then "" else " (" + (if .role_can_login == "yes" then "login" else "group" end) + ")" end);
 
+def dbstatus: if .checked then (if .n_objects == 0 then "checked, 0 objects" else "checked" end) else "NOT CHECKED" end;
+
 .databases as $dbs
 | .rows as $rows
+| .summary as $s
+| ([ (if ($s.hidden_by_roles // 0) > 0 then "\($s.hidden_by_roles) rows left out by role_include / role_exclude" else empty end),
+     (if ($s.hidden_schemas // 0) > 0 then "\($s.hidden_schemas) schemas left out by schema_include / schema_exclude" else empty end),
+     (if ($s.empty_databases // 0) > 0 then "\($s.empty_databases) checked database(s) returned 0 objects" else empty end) ] | join("; ")) as $filters
 | "PostgreSQL permissions inventory",
   "Server:      \(.meta.label // "\(.meta.host):\(.meta.port)")",
   "PostgreSQL:  \($info.version_short)",
@@ -15,6 +21,7 @@ def who: .grantee + (if .role_can_login == "" then "" else " (" + (if .role_can_
   "Session:     read-only transaction, statement_timeout=\(.meta.statement_timeout)",
   "Roles:       include \($info.role_include); exclude \($info.role_exclude)  (memberships in excluded roles are still listed)",
   "Schemas:     include \($info.schema_include); exclude \($info.schema_exclude)",
+  (if $filters != "" then "Left out:    \($filters)" else empty end),
   "Totals:      \(.summary.rows) rows; \(.summary.roles) roles (\(.summary.logins) logins, \(.summary.groups) groups); \(.summary.needs_set_role) need SET ROLE; \(.summary.checked) of \(.summary.databases) databases checked",
   ( if .servers then
       (.servers | maxlen(.label)) as $wl
@@ -27,9 +34,10 @@ def who: .grantee + (if .role_can_login == "" then "" else " (" + (if .role_can_
   "Databases",
   ( ($dbs | maxlen(.name)) as $wn
     | ($dbs | maxlen(.owner)) as $wo
-    | ("  " + ("DATABASE" | pad([$wn, 8] | max)) + "  " + ("OWNER" | pad([$wo, 5] | max)) + "  ROLES  STATUS       WHO CAN CONNECT"),
+    | ($dbs | map(dbstatus | length) | max // 0 | [., 11] | max) as $ws
+    | ("  " + ("DATABASE" | pad([$wn, 8] | max)) + "  " + ("OWNER" | pad([$wo, 5] | max)) + "  ROLES  " + ("STATUS" | pad($ws)) + "  WHO CAN CONNECT"),
       ($dbs[] | "  " + (.name | pad([$wn, 8] | max)) + "  " + (.owner | pad([$wo, 5] | max)) + "  "
-        + (.roles_with_access | pad(5)) + "  " + ((if .checked then "checked" else "NOT CHECKED" end) | pad(11)) + "  " + .connect_label
+        + (.roles_with_access | pad(5)) + "  " + (dbstatus | pad($ws)) + "  " + .connect_label
         + (if .checked then "" else "  [" + .reason + "]" end)) ),
   "",
   ( ($rows | map(.database) | reduce .[] as $x ([]; if index($x) then . else . + [$x] end)) as $order

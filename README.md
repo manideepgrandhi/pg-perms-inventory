@@ -2,7 +2,7 @@
 
 `pg_perms_inventory.sh` is a **read-only** permissions inventory for PostgreSQL and Aurora / RDS PostgreSQL. It lists what each role can do, whether or not the role can log in, and writes an Excel-safe CSV, a self-contained HTML report and a text report. It prints the full path of every file it wrote.
 
-**Version 1.0.0.** Six levels (server, database, schema, object, default privileges, foreign data); effective access with group chains (`app_user → app_rw → app_owner`) resolved for every level, including NOINHERIT and the predefined data roles; `--role` and `--object` views; several servers in one run with a combined report; e-mail; CI.
+**Version 1.0.0 (1.0.1 unreleased: `--debug`, `--password`, loud checks).** Six levels (server, database, schema, object, default privileges, foreign data); effective access with group chains (`app_user → app_rw → app_owner`) resolved for every level, including NOINHERIT and the predefined data roles; `--role` and `--object` views; several servers in one run with a combined report; e-mail; CI.
 
 ![HTML report, light theme: database list, summary cards, filters and the privilege table](samples/report-light.png)
 
@@ -61,7 +61,7 @@ If any database is not checked the reports are still written and the exit code i
 
 ## Requirements
 
-`bash` 4.4 or newer, `psql` and `jq` 1.6 or newer. The AWS CLI only with `auth = iam`. The script installs nothing and writes only the report files.
+`bash` 4.4 or newer, `psql` and `jq` 1.6 or newer. The AWS CLI only with `auth = iam`. The test suite runs with jq 1.6, 1.7 and 1.8 and with psql 14, 17 and 18 (a newer `psql` than the server is fine). The lib folder (`lib/`) must stay next to the script, from the same download; the script may be started through a symbolic link. The script installs nothing and writes only the report files.
 
 ## Quick start
 
@@ -85,10 +85,21 @@ cp pg_perms_inventory.conf my.conf          # optional: the file next to the scr
 | `-c, --conf FILE` | Settings file (default: `pg_perms_inventory.conf` next to the script). |
 | `--port N` | Port, instead of `default_port`. `--server HOST:PORT` wins over `default_port`; giving a different `--port` as well is an error. |
 | `-u, --user`, `--sslmode`, `--auth`, `--aws-profile`, `--aws-region`, `-o, --output-dir`, `--formats` | Override the setting of the same name for one run. |
+| `--password [VALUE]` | Password for this run. Without a value the script asks on the terminal (no echo). See *Password* below. |
+| `--debug` | Keep the raw results of the run in a debug folder (see *Troubleshooting*). |
 | `--check-conf` | Validate the settings, show the values in effect and where each came from, then stop. No connection is made. |
 | `-V, --version`, `-h, --help` | |
 
-The password is **never** accepted on the command line.
+### Password
+
+The password comes from the first of these that is set:
+
+1. `--password VALUE`, or `--password` alone to be asked for it (typed without echo; needs a terminal; an empty answer is an error).
+2. `PGPASSWORD`.
+3. `~/.pgpass` (`PGPASSFILE`) when `auth = pgpass`.
+4. An IAM token when `auth = iam`.
+
+The log line `auth: …` and `versions.txt` in the debug folder say **which** source was used, never the value. The password is never printed, never written to a report, a log or the debug folder, and it does not show in `bash -x`. Inside the script it is passed to `psql` through `PGPASSWORD` in the environment, not on the `psql` command line. One caveat: `--password VALUE` is visible to other users of the same machine in `ps` while the script runs, and ends up in your shell history. Prefer `--password` with no value (prompt), `PGPASSWORD`, or `.pgpass` on a shared jump box. `--pass`, `--pwd` and `-W` are not options and are refused.
 
 ### Many ports and many servers
 
@@ -137,7 +148,7 @@ Both views use the same inventory, filtered; the file names carry the view (`pg_
 
 Set `email = yes` (or give `--email`; `--no-email` turns it off for one run) and fill `alert_emails` (recipients, comma-separated), optionally `alert_from` and `mail_command`. After the reports are written the script sends one message: rows by level, how many need SET ROLE, which databases were not checked, which servers were not read, and the full paths of the reports; for a several-server run, the combined report. It uses the mail program on the box: `mail_command` (one command or path, no arguments), or the first of `sendmail`, `/usr/sbin/sendmail`, `/usr/lib/sendmail`, `mail`, `mailx`. With `sendmail` (a command whose name starts with `sendmail`) the message is a complete MIME mail with the reports attached; any other command is run as `COMMAND -s SUBJECT [-r FROM] RECIPIENTS` and gets the text only. The reports hold no password or secret value (masking), so the mail does not either. If sending fails (no mail program, or it exits with an error) the reports stay, a warning says why, and the exit code is **7**.
 
-Password sources, in the order libpq uses them: `PGPASSWORD`, then `.pgpass` (`PGPASSFILE`). With `auth = iam` the script asks the AWS CLI for a token with `aws rds generate-db-auth-token --hostname HOST --port PORT --username LOGIN --region REGION` for **that server's port**, and uses it as the password. The token is never printed. Use `sslmode` `require` or stronger with IAM.
+Password sources, in order: `--password`, `PGPASSWORD`, then `.pgpass` (`PGPASSFILE`) (see *Password*). With `auth = iam` the script asks the AWS CLI for a token with `aws rds generate-db-auth-token --hostname HOST --port PORT --username LOGIN --region REGION` for **that server's port**, and uses it as the password. The token is never printed. Use `sslmode` `require` or stronger with IAM.
 
 ## Audit login
 
@@ -201,6 +212,62 @@ Every setting is in this one file and **every setting must be present**: the scr
 
 **TXT** (`.txt`): the same content for a terminal or a ticket.
 
+## Troubleshooting
+
+### A level is missing, or a database shows no schemas
+
+Look at the log first. Every checked database gets one line:
+
+```
+[INFO] database orders: 5 schemas, 10 tables (with views and sequences), 3 functions, 2 types, 4 default-privilege entries, 5 foreign-data objects
+```
+
+If a checked database returns **0 schemas or 0 objects** the script says so loudly, and the reports show **checked, 0 objects** (HTML pill, TXT status column) instead of a plain "Checked":
+
+```
+[WARN] database orders: checked, but 0 schemas were returned (5 left out by schema_include = zzz_matches_nothing and schema_exclude = pg_catalog,information_schema,pg_toast). ...
+```
+
+Check, in this order:
+
+- **Filters.** `schema_include` / `schema_exclude` hide schemas; the log says how many (`left out by schema_include / schema_exclude`). `role_include` / `role_exclude` hide rows of roles such as `rds*` and `pg_*` (`left out by role_include / role_exclude: N rows`; the HTML and TXT show the same under the cards / in the header). Set the setting empty or `*` to see everything.
+- **Really empty.** A database with no user schemas legitimately gives 0. Compare with `psql -d DB -c '\dn'` as the audit login.
+- **Same download.** The script and `lib/` must come from the same download. A mismatch is reported as a lib / script mismatch and exit 3.
+
+### `--debug`: keep what the run collected
+
+```bash
+./pg_perms_inventory.sh --server HOST --all-dbs --debug
+```
+
+Everything the normal run does, plus a folder `debug_<server>_<timestamp>/` in the output folder (mode 700, files 600) and the same folder as `.tar.gz` when `tar` exists. The temporary folder of the run is kept too and its path is printed (delete it when done). The last log lines are:
+
+```
+[INFO] --debug: debug folder: /home/dba/out/debug_HOST-5432_20261203_160452 (and ….tar.gz when tar is installed)
+[INFO] --debug: temporary folder kept: /tmp/pg_perms_inventory.Cdnc9G (raw results of this run, secret option values masked; delete it when you are done)
+```
+
+| File | What it holds |
+|---|---|
+| `README.txt` | What each file is. |
+| `versions.txt` | Script, `psql`, `jq`, `bash` and system versions; server, login and the password **source** (never the value). |
+| `settings.txt` | The settings in effect. |
+| `scope.json`, `status.json` | The databases looked at, and per database `checked` / the reason it was not. |
+| `schema_inc.json`, `schema_exc.json` | `schema_include` / `schema_exclude` as regular expressions. An empty list would match no schema, and the script stops with exit 3 instead. |
+| `databases.json`, `db_N_<name>.json` | Raw facts of each checked database, as returned by the server. |
+| `dbfacts.json` | The same facts merged as `{database: facts}`. Its keys must be exactly the checked databases (checked before the report is built). |
+| `facts_counts.json`, `summary.json` | Sizes of the server-level facts; the report summary and per-database counts (`n_schemas`, `n_tables`, `n_objects`, `n_defaults`, `n_fdw`, `n_hidden_schemas`). |
+
+No password or IAM token is in the folder. Values of secret-looking options of foreign servers, user mappings and role settings are masked (`********`). Names of roles, schemas and tables are real, so treat the folder as confidential.
+
+### Exit 3: `internal check failed`
+
+The script cross-checks its own steps and refuses to write a report that would silently lack data: the merged facts must cover exactly the checked databases, every regular-expression list must have the expected entries, and every checked database must be in the built inventory. A failure says which check, writes no report, and `--debug` keeps the evidence.
+
+### Authentication
+
+If the log shows `auth: PGPASSWORD` when you expected `.pgpass`, an exported `PGPASSWORD` (or `--password`) wins over `.pgpass`; unset it. With `--password` and no terminal (cron, a pipe) the script stops with exit 1 and says so.
+
 ## Exit codes
 
 | Code | Meaning |
@@ -208,7 +275,7 @@ Every setting is in this one file and **every setting must be present**: the scr
 | 0 | Done, every database was checked. |
 | 1 | Usage error (options, or an unknown role / database / schema / object). |
 | 2 | Problem in the settings file or the servers file. |
-| 3 | Cannot connect or query. |
+| 3 | Cannot connect or query, or an internal check failed (see *Troubleshooting*). |
 | 4 | Cannot write the output. |
 | 5 | Reports written, but some databases could not be checked (listed as **Not checked**). |
 | 6 | Reports written, but at least one server of a servers file could not be read (listed as **UNREACHABLE** / **FAILED** with the reason). |
@@ -227,7 +294,7 @@ shellcheck pg_perms_inventory.sh tests/run_tests.sh
 
 The suite also covers the views, several servers and e-mail (a stand-in `sendmail` / `mailx` saves the message; nothing is sent).
 
-The suite starts **two throw-away servers on two ports** (default 55432 and 55433, `PG_PORT_A` / `PG_PORT_B`), each with its own password for the same login, SSL on and SCRAM, loads `tests/fixture.sql` (simulated `rdsadmin` / `rds_superuser`, group chains, a NOINHERIT member, databases that cannot be checked, secret-looking role settings, role names that try to break CSV and HTML, and in `orders` and `billing`: schemas, tables with the same and with different privileges, a column grant, functions, a procedure, types, row-level security policies, default privileges, a postgres_fdw server with user mappings that carry passwords, and a foreign table), and runs the script against both. It checks the CSV, HTML and TXT, masking, Excel-safety, the not-checked databases, the port-specific `.pgpass` and IAM token, that no `*` pattern is ever expanded by the shell (decoy files are in the working folder), that user-mapping options are hidden from a login that may not read them and masked for a superuser that may, and, from the server log, that the audit login only reads. Nothing outside a temporary folder is touched and nothing is installed. The same suite runs in GitHub Actions on every push and pull request (`.github/workflows/ci.yml`): shellcheck, then the tests on PostgreSQL 14, 15, 16 and 17 with both servers on the same version, and on the mixed pairs 14 + 17 and 17 + 14, each with the two servers on ports 55432 and 55433.
+The suite starts **two throw-away servers on two ports** (default 55432 and 55433, `PG_PORT_A` / `PG_PORT_B`), each with its own password for the same login, SSL on and SCRAM, loads `tests/fixture.sql` (simulated `rdsadmin` / `rds_superuser`, group chains, a NOINHERIT member, databases that cannot be checked, secret-looking role settings, role names that try to break CSV and HTML, and in `orders` and `billing`: schemas, tables with the same and with different privileges, a column grant, functions, a procedure, types, row-level security policies, default privileges, a postgres_fdw server with user mappings that carry passwords, and a foreign table), and runs the script against both. It checks the CSV, HTML and TXT, masking, Excel-safety, the not-checked databases, the port-specific `.pgpass` and IAM token, that no `*` pattern is ever expanded by the shell (decoy files are in the working folder), that user-mapping options are hidden from a login that may not read them and masked for a superuser that may, and, from the server log, that the audit login only reads. Nothing outside a temporary folder is touched and nothing is installed. The same suite runs in GitHub Actions on every push and pull request (`.github/workflows/ci.yml`): shellcheck, then the tests on PostgreSQL 14, 15, 16 and 17 with both servers on the same version, and on the mixed pairs 14 + 17 and 17 + 14, each with the two servers on ports 55432 and 55433. A second job (`tests-tools`) runs the same suite with the **psql 18** client and **jq 1.8.2** against PostgreSQL 14 and 17 (14 + 14, 17 + 17, 14 + 17), and with psql 14 and jq 1.6 (the jq binaries are downloaded from the jq release and verified by SHA-256). The suite also covers mixed-case, spaced, dashed and quoted role names, a checked database with no facts, the empty-regex and key-mismatch guards, a symlinked script, `--debug`, and `--password` (prompt, precedence, never logged).
 
 ## License
 
