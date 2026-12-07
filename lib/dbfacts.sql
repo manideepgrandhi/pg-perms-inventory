@@ -23,6 +23,13 @@ FROM pg_namespace n JOIN pg_roles o ON o.oid = n.nspowner
 WHERE n.nspname ~ ANY(:'inc_re'::text[]) AND n.nspname !~ ALL(:'exc_re'::text[])
   AND n.oid <> pg_my_temp_schema() AND NOT pg_is_other_temp_schema(n.oid) \gset
 
+-- user schemas the filters leave out (the report says how many were hidden; the system schemas are always out and not counted)
+SELECT coalesce(json_agg(n.nspname ORDER BY n.nspname), '[]') AS hidden_schemas
+FROM pg_namespace n
+WHERE NOT (n.nspname ~ ANY(:'inc_re'::text[]) AND n.nspname !~ ALL(:'exc_re'::text[]))
+  AND n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+  AND n.oid <> pg_my_temp_schema() AND NOT pg_is_other_temp_schema(n.oid) \gset
+
 -- tables, views, materialized views and sequences (foreign tables come with the foreign-data facts)
 SELECT coalesce(json_agg(json_build_object(
            'schema', n.nspname, 'name', c.relname, 'owner', o.rolname,
@@ -153,7 +160,7 @@ WHERE n.nspname ~ ANY(:'inc_re'::text[]) AND n.nspname !~ ALL(:'exc_re'::text[])
   AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e') \gset
 
 SELECT json_build_object(
-    'schemas', :'schemas'::json, 'relations', :'relations'::json, 'col_privs', :'col_privs'::json,
+    'schemas', :'schemas'::json, 'hidden_schemas', :'hidden_schemas'::json, 'relations', :'relations'::json, 'col_privs', :'col_privs'::json,
     'functions', :'functions'::json, 'types', :'types'::json, 'languages', :'languages'::json,
     'policies', :'policies'::json, 'default_acls', :'default_acls'::json,
     'fdws', :'fdws'::json, 'fservers', :'fservers'::json, 'user_mappings', :'user_mappings'::json,

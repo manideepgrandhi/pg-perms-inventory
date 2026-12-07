@@ -621,3 +621,78 @@ $ echo $?
 | 5 | reports written, some databases not checked |
 | 6 | reports written, at least one server could not be read |
 | 7 | reports written, the e-mail could not be sent |
+
+## 17. A level is empty: the log, `checked, 0 objects`, and `--debug`
+
+A checked database that returns no schemas (here because `schema_include = zzz_matches_nothing` matches none of its 5 schemas) is a warning in the log, a `checked, 0 objects` status in the reports, and a `Left out:` line in the text report. Real output:
+
+```
+$ ./pg_perms_inventory.sh --server 127.0.0.1:55432 --db orders --conf nomatch.conf
+[INFO] server 127.0.0.1:55432 (port from --server HOST:PORT)
+[INFO] auth: .pgpass (user secaudit_ro)
+[INFO] connected: PostgreSQL 17.12 (read-only transaction, statement_timeout=30s)
+[INFO] mode: --db orders
+[INFO] database orders: 0 schemas, 0 tables (with views and sequences), 0 functions, 0 types, 1 default-privilege entries, 4 foreign-data objects; 5 schemas left out by schema_include / schema_exclude (=odd, public, reporting, scratch_tmp, warehouse)
+[WARN] database orders: checked, but 0 schemas were returned (5 left out by schema_include = zzz_matches_nothing and schema_exclude = pg_catalog,information_schema,pg_toast). Its schema, object, default and foreign-data levels are empty; run with --debug to keep the raw data
+[INFO] databases: 1 checked (orders); not checked: none
+[INFO] role filters: include *; exclude rds*,pg_*; full access roles: rds_superuser; owners_once=yes
+[INFO] schema filters: include zzz_matches_nothing; exclude pg_catalog,information_schema,pg_toast; collapse_same_schema=yes
+[INFO] roles: 23 (13 logins, 10 group roles); PUBLIC grants always included
+[INFO] rows: server 46, database 16, schema 0, object 1, default 1, fdw 18; total 82 (need SET ROLE: 2); grouped by role, object and access path
+[INFO] left out by role_include / role_exclude: 22 rows (server 21, database 1, schema 0, object 0, default 0, fdw 0); set role_exclude empty to see them
+[INFO] left out by schema_include / schema_exclude: 5 schemas (see the database lines above)
+Output (3 files):
+  /home/dba/out_zero/pg_perms_127-0-0-1-55432_20261203_160452.csv
+  /home/dba/out_zero/pg_perms_127-0-0-1-55432_20261203_160452.html
+  /home/dba/out_zero/pg_perms_127-0-0-1-55432_20261203_160452.txt
+
+# in the text report:
+Left out:    22 rows left out by role_include / role_exclude; 5 schemas left out by schema_include / schema_exclude; 1 checked database(s) returned 0 objects
+  orders    app_owner  13     checked, 0 objects  PUBLIC (all roles)
+```
+
+(The `=odd` schema is one of the fixture's hostile names.) The same run with normal filters, plus `--debug`:
+
+```
+$ ./pg_perms_inventory.sh --server 127.0.0.1:55432 --db orders --debug
+[INFO] server 127.0.0.1:55432 (port from --server HOST:PORT)
+[INFO] auth: .pgpass (user secaudit_ro)
+[INFO] connected: PostgreSQL 17.12 (read-only transaction, statement_timeout=30s)
+[INFO] mode: --db orders
+[INFO] database orders: 5 schemas, 10 tables (with views and sequences), 3 functions, 2 types, 4 default-privilege entries, 5 foreign-data objects
+[INFO] databases: 1 checked (orders); not checked: none
+[INFO] role filters: include *; exclude rds*,pg_*; full access roles: rds_superuser; owners_once=yes
+[INFO] schema filters: include *; exclude pg_catalog,information_schema,pg_toast; collapse_same_schema=yes
+[INFO] roles: 23 (13 logins, 10 group roles); PUBLIC grants always included
+[INFO] rows: server 46, database 16, schema 31, object 67, default 10, fdw 20; total 190 (need SET ROLE: 22); grouped by role, object and access path
+[INFO] left out by role_include / role_exclude: 22 rows (server 21, database 1, schema 0, object 0, default 0, fdw 0); set role_exclude empty to see them
+Output (3 files):
+  /home/dba/out_dbg/pg_perms_127-0-0-1-55432_20261203_160452.csv
+  /home/dba/out_dbg/pg_perms_127-0-0-1-55432_20261203_160452.html
+  /home/dba/out_dbg/pg_perms_127-0-0-1-55432_20261203_160452.txt
+[INFO] --debug: debug folder: /home/dba/out_dbg/debug_127-0-0-1-55432_20261203_160452 (and /home/dba/out_dbg/debug_127-0-0-1-55432_20261203_160452.tar.gz when tar is installed)
+[INFO] --debug: temporary folder kept: /tmp/pg_perms_inventory.Cdnc9G (raw results of this run, secret option values masked; delete it when you are done)
+
+$ ls -l /home/dba/debug_127-0-0-1-55432_20261203_160452/
+-rw------- README.txt          -rw------- databases.json     -rw------- db_1_orders.json
+-rw------- dbfacts.json        -rw------- facts_counts.json  -rw------- schema_exc.json
+-rw------- schema_inc.json     -rw------- scope.json         -rw------- settings.txt
+-rw------- status.json         -rw------- summary.json       -rw------- versions.txt
+```
+
+`status.json`, `schema_inc.json`, `schema_exc.json` and `versions.txt` from that folder:
+
+```
+{"orders":{"checked":true,"reason":""}}
+["^.*$"]
+["^pg_catalog$","^information_schema$","^pg_toast$"]
+script:  pg_perms_inventory.sh 1.0.1-dev
+server:  127.0.0.1 port 55432, login secaudit_ro, password from .pgpass (the value is not recorded)
+```
+
+Password sources, highest first: `--password`, `PGPASSWORD`, `.pgpass`, IAM. With `--password` and no value the script asks, without echo:
+
+```
+$ ./pg_perms_inventory.sh --server HOST --db orders --password
+Password for secaudit_ro:
+```

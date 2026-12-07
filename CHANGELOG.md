@@ -4,6 +4,14 @@ Plain-English features for each published release. The What's new page is built 
 
 ## Unreleased
 
+- `--debug`: keeps the raw results of a run in a folder `debug_<server>_<timestamp>/` in the output folder (mode 700, files 600; also a `.tar.gz`) and prints its full path: versions (never a password), settings, the databases and their status, `schema_include` / `schema_exclude` as regular expressions, the raw facts of each database, the merged `dbfacts.json`, and the summary with per-database counts. The temporary folder is kept too. Secret option values stay masked.
+- Loud checks: the facts of all databases, `schema_include` and `schema_exclude` are built in one place and checked before the report is written. The script stops with exit 3 and a plain message if the merged facts do not cover exactly the checked databases, a regular-expression list is empty or has the wrong length, or a checked database is missing from the built inventory. The log has one line of counts per database (schemas, tables, functions, types, default privileges, foreign-data objects) and a warning when a checked database returns 0 schemas or 0 objects.
+- Reports: `checked, 0 objects` in the database list (HTML and TXT), a note under the summary cards in the HTML, and a `Left out:` line in the text report. The log and the summary now count the rows hidden by `role_include` / `role_exclude` and the schemas hidden by `schema_include` / `schema_exclude`. A database with no check result is shown as not checked (it used to default to "checked").
+- `--password [VALUE]`: the password for this run, or a silent prompt when no value is given. Order: `--password`, `PGPASSWORD`, `.pgpass`, IAM token. The value is never printed or written and does not appear in `bash -x`; the log says only which source was used. `--pass`, `--pwd` and `-W` are still refused. `--password VALUE` is visible in `ps` and shell history; use the prompt on a shared machine.
+- jq 1.6 works again (decision: kept, not raised to 1.7): `label` is a reserved word in jq 1.6, and its use as a variable and field name was renamed. The suite is run with jq 1.6, 1.7 and 1.8.2 and with psql 18.
+- The script can be started through a symbolic link (the lib folder is found with `readlink -f`) and says so clearly if the lib folder is missing. `schema_include` with no pattern, and `schema_exclude` made only of commas, are now settings errors (exit 2).
+- Tests: role names with mixed case, spaces, dashes and quotes that own schemas and tables; a checked database with no facts; guards for an empty regular-expression list and for a key mismatch; a symlinked script; `--debug`; `--password` prompt (in a pseudo-terminal), precedence and no-leak checks. CI: a new `tests-tools` job runs the suite with the psql 18 client and jq 1.8.2 against PostgreSQL 14 and 17, and with psql 14 and jq 1.6.
+
 ## 1.0.0
 
 Released 3 Dec 2026 (IST).

@@ -27,18 +27,20 @@
 # reads system catalogs only, and installs nothing on the server.
 # Every setting lives in pg_perms_inventory.conf (next to this script, or --conf FILE). There are no built-in values.
 # E-mail (--email, settings alert_emails / alert_from / mail_command): the summary, with the reports attached when sendmail is used.
-# Needs: bash 4.4+, psql, jq 1.6+; the AWS CLI only with auth = iam; sendmail, mail or mailx only for e-mail.
+# Needs: bash 4.4+, psql, jq 1.6+ (also tested with jq 1.8 and psql 18); the AWS CLI only with auth = iam; sendmail, mail or mailx only for e-mail.
 #
 # Exit codes: 0 ok, 1 usage error (also an unknown role, database, schema or object), 2 settings file problem,
-#             3 cannot connect or query, 4 cannot write output,
+#             3 cannot connect or query (also: an internal check failed, e.g. the facts of a checked database were lost), 4 cannot write output,
 #             5 reports written, but some databases could not be checked (listed as "not checked"),
 #             6 reports written, but a server could not be read (unreachable, login refused, or the database, role or object asked for is missing there),
 #             7 reports written, but the e-mail could not be sent (7 wins over 6, 6 over 5).
 set -uo pipefail
 set -f   # no file name expansion anywhere: patterns such as pg_* and rds* always stay literal
 
-SCRIPT_VERSION="1.0.0"
-SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+SCRIPT_VERSION="1.0.1-dev"
+# the folder of the real script file, also when it is started through a symbolic link (lib/ and the settings file sit next to it)
+SCRIPT_PATH=$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null) || SCRIPT_PATH=${BASH_SOURCE[0]}
+SCRIPT_DIR=$(cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd -P)
 LIBDIR="$SCRIPT_DIR/lib"
 umask 077
 
@@ -80,6 +82,8 @@ Settings (each overrides the value in pg_perms_inventory.conf for this run):
       --auth pgpass|iam    Password from .pgpass / PGPASSWORD, or an IAM token (aws rds generate-db-auth-token)
       --aws-profile NAME   AWS CLI profile for the IAM token
       --aws-region NAME    Region for the IAM token
+      --password [VALUE]   Password for the login. Without a value the script asks for it on the terminal (nothing is shown).
+                           Order of precedence: --password, PGPASSWORD, ~/.pgpass, IAM token (auth = iam). Never logged or written.
   -o, --output-dir DIR     Folder for the reports
       --formats LIST       csv, html, txt (comma-separated)
 
@@ -88,12 +92,15 @@ E-mail (settings alert_emails, alert_from, mail_command):
       --no-email           Do not send, whatever the settings file says
 
 Other:
+      --debug              Keep the temporary folder and write a debug folder (raw per-database facts, the schema filters, the
+                           counts, tool versions) under the output folder, to find out why something is missing. No password in it.
       --check-conf         Validate the settings and show the values in effect, then stop (no connection)
   -V, --version            Show the version
   -h, --help               Show this help
 
 The server's port comes from --server HOST:PORT, else --port, else default_port. The IAM token and the .pgpass lookup use that port.
-The password is never given on the command line: put it in ~/.pgpass (chmod 600), export PGPASSWORD, or use auth = iam.
+Password: ~/.pgpass (chmod 600), export PGPASSWORD, auth = iam, or --password (a value on the command line is visible to other
+users in the process list: prefer --password with no value, which asks for it, or PGPASSWORD).
 Audit login: CONNECT on the databases you want checked; see the README (Audit login).
 USAGE
 }
@@ -190,6 +197,8 @@ validate_conf() {
     (( n > 0 )) || die 2 "setting output_formats must name at least one of csv, html, txt"
     [[ -n "$(list_words "${CONF[role_include]}")" ]] || die 2 "setting role_include must hold at least one pattern (use * for every role)"
     [[ -n "$(list_words "${CONF[mask_patterns]}")" ]] || die 2 "setting mask_patterns must hold at least one pattern"
+    [[ -n "$(list_words "${CONF[schema_include]}")" ]] || die 2 "setting schema_include = '${CONF[schema_include]}' holds no pattern, so no schema would be listed (use * for every schema)"
+    [[ -z "${CONF[schema_exclude]}" || -n "$(list_words "${CONF[schema_exclude]}")" ]] || die 2 "setting schema_exclude = '${CONF[schema_exclude]}' holds no pattern: leave it empty to exclude nothing"
     if [[ "${CONF[auth]}" == iam ]]; then
         in_list "${CONF[sslmode]}" require verify-ca verify-full || die 2 "auth = iam needs sslmode = require, verify-ca or verify-full (found ${CONF[sslmode]})"
     fi
@@ -198,6 +207,8 @@ validate_conf() {
 # ---------------------------------------------------------------------------- arguments
 SERVER=""; DB=""; ALL_DBS=0; CONF_FILE=""; CHECK_CONF=0
 SERVERS_FILE_MODE=0; MULTI=0
+DEBUG=0
+PW_CLI=0; PW_VALUE=""; PW_HAS_VALUE=0; PW_SOURCE=""
 VIEW_LABEL=""; VIEW_TAG=""
 ROLE=""; WITH_PUBLIC=0; OBJECT_SPEC=""; OBJ_DB=""; OBJ_SCHEMA=""; OBJ_NAME=""
 parse_args() {
@@ -221,10 +232,12 @@ parse_args() {
             --servers-file)    [[ $# -ge 2 ]] || die 1 "$1 needs a value"; CLI_SET[servers_file]=$2; shift 2 ;;
             --email)           CLI_SET[email]=yes; shift ;;
             --no-email)        CLI_SET[email]=no; shift ;;
+            --debug)           DEBUG=1; shift ;;
+            --password)        PW_CLI=1; shift ;;   # the value, if any, was taken out of the arguments before anything is traced (see the end of the file)
             --check-conf)      CHECK_CONF=1; shift ;;
             -V|--version)      echo "pg_perms_inventory.sh $SCRIPT_VERSION"; exit 0 ;;
             -h|--help)         usage; exit 0 ;;
-            --password|--pass|--pwd|-W) die 1 "the password is never given on the command line: use ~/.pgpass, PGPASSWORD, or auth = iam" ;;
+            --pass|--pwd|-W)   die 1 "unknown option: $1 (the password option is --password [VALUE])" ;;
             *)                 die 1 "unknown option: $1 (see --help)" ;;
         esac
     done
@@ -296,15 +309,56 @@ show_conf() {   # the values in effect, with where each came from
         printf '  %-24s %-40s %s\n' "$k" "${CONF[$k]:-(empty)}" "$src"
     done
     if [[ -n "$HOST" ]]; then echo "Server: $HOST  port $PORT  (from $PORT_SRC)"; fi
+    echo "Password comes from: ${PW_SOURCE:-$(password_source)} (the value is never shown)"
 }
 
 # ---------------------------------------------------------------------------- connection
 TMP=""
 # shellcheck disable=SC2329  # called through the EXIT trap
-cleanup() { if [[ -n "$TMP" && -d "$TMP" ]]; then rm -rf -- "$TMP"; fi; }
+cleanup() {
+    [[ -n "$TMP" && -d "$TMP" ]] || return 0
+    if (( DEBUG )); then
+        local f
+        while IFS= read -r f; do
+            [[ -n "$f" ]] && printf '%s [INFO] --debug: debug folder: %s (and %s.tar.gz when tar is installed)\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$(cat -- "$f")" "$(cat -- "$f")" >&2
+        done < <(find "$TMP" -maxdepth 2 -name debug_dir -type f 2>/dev/null | sort)
+        printf '%s [INFO] --debug: temporary folder kept: %s (raw results of this run, secret option values masked; delete it when you are done)\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$TMP" >&2
+    else
+        rm -rf -- "$TMP"
+    fi
+}
 trap cleanup EXIT
-IAM_TOKEN=""
 SQL_ERR=""
+
+# password_source: where the password comes from. Order: --password, PGPASSWORD, ~/.pgpass (auth = pgpass), IAM token (auth = iam).
+password_source() {
+    if (( PW_CLI )); then echo "--password"
+    elif [[ -n "${PGPASSWORD:-}" ]]; then echo "PGPASSWORD"
+    elif [[ "${CONF[auth]}" == iam ]]; then echo "IAM token"
+    else echo ".pgpass"; fi
+}
+# xtrace_off / xtrace_back: a password must not show up in a "bash -x" trace, so the lines that touch it run with tracing off
+XT_WAS_ON=0
+xtrace_off() { XT_WAS_ON=0; [[ $- == *x* ]] && XT_WAS_ON=1; { set +x; } 2>/dev/null; return 0; }
+xtrace_back() { (( XT_WAS_ON )) && set -x; return 0; }
+# set_password: put $PW_VALUE into PGPASSWORD (psql reads it from there; it is never put on a command line) and forget the copy
+set_password() {
+    xtrace_off
+    if [[ -z "$PW_VALUE" ]]; then xtrace_back; die 1 "--password: the password is empty"; fi
+    PGPASSWORD=$PW_VALUE; export PGPASSWORD; PW_VALUE=""
+    xtrace_back
+}
+# ask_password: --password without a value asks on the terminal, nothing is echoed
+ask_password() {
+    [[ -t 0 ]] || die 1 "--password without a value asks for the password on the terminal, but there is no terminal here: give --password VALUE, export PGPASSWORD or use ~/.pgpass"
+    xtrace_off
+    local ok=0
+    IFS= read -rs -p "Password for ${CONF[login]}: " PW_VALUE && ok=1
+    printf '\n' >&2
+    [[ -n "$PW_VALUE" ]] || ok=0
+    xtrace_back
+    (( ok )) || die 1 "no password was typed"
+}
 
 # iam_region: the region for the token: aws_region, else the Aurora host name, else AWS_REGION / AWS_DEFAULT_REGION.
 iam_region() {
@@ -315,17 +369,17 @@ iam_region() {
     printf '%s' "$region"
 }
 
-# iam_token REGION: print a short-lived password for the login, made for THIS server and port.
-# The token is only ever passed to psql through PGPASSWORD.
+# iam_token REGION: a short-lived password for the login, made for THIS server and port, put into PGPASSWORD (nowhere else, never echoed).
 iam_token() {
     command -v aws >/dev/null 2>&1 || die 3 "auth = iam needs the AWS CLI (aws) on the PATH"
     local region=$1
     local args=(rds generate-db-auth-token --hostname "$HOST" --port "$PORT" --username "${CONF[login]}" --region "$region")
     [[ -n "${CONF[aws_profile]}" ]] && args+=(--profile "${CONF[aws_profile]}")
-    local tok
-    tok=$(aws "${args[@]}" 2>"$TMP/aws.err") || die 3 "could not get an IAM token: $(head -n1 "$TMP/aws.err")"
-    [[ -n "$tok" ]] || die 3 "the AWS CLI returned an empty IAM token"
-    printf '%s' "$tok"
+    xtrace_off
+    PW_VALUE=$(aws "${args[@]}" 2>"$TMP/aws.err") || { xtrace_back; die 3 "could not get an IAM token: $(head -n1 "$TMP/aws.err")"; }
+    [[ -n "$PW_VALUE" ]] || { xtrace_back; die 3 "the AWS CLI returned an empty IAM token"; }
+    xtrace_back
+    set_password
 }
 
 # run_sql DB SQLFILE OUTFILE [PSQL ARGS...]: run a SQL file in DB, its single output line to OUTFILE. Returns 0, or 1 with $SQL_ERR set.
@@ -336,7 +390,6 @@ run_sql() {
     local -a env=(PGHOST="$HOST" PGPORT="$PORT" PGUSER="${CONF[login]}" PGDATABASE="$db" PGSSLMODE="${CONF[sslmode]}"
         PGCONNECT_TIMEOUT="${CONF[connect_timeout]}" PGAPPNAME=pg_perms_inventory
         PGOPTIONS="-c default_transaction_read_only=on -c statement_timeout=${CONF[statement_timeout]}")
-    [[ "${CONF[auth]}" == iam ]] && env+=(PGPASSWORD="$IAM_TOKEN")
     env "${env[@]}" psql -X -q -At -w -v ON_ERROR_STOP=1 -v "stmt_timeout=${CONF[statement_timeout]}" "$@" -f "$sqlfile" >"$out" 2>"$TMP/psql.err"
     rc=$?
     if (( rc != 0 )); then
@@ -364,23 +417,167 @@ make_view() {
     VIEW_TAG=${VIEW_TAG//[^A-Za-z0-9_-]/-}; VIEW_TAG=${VIEW_TAG:0:80}
 }
 
+# resolve_outdir: OUTDIR_ABS = the absolute output folder (created when missing)
+OUTDIR_ABS=""
+resolve_outdir() {
+    local o=${CONF[output_dir]}
+    mkdir -p -- "$o" || die 4 "cannot create the output folder $o"
+    OUTDIR_ABS=$(cd -- "$o" && pwd -P) || die 4 "cannot open the output folder $o"
+}
+# server_short: SHORT = the server part of the file names
+SHORT=""
+server_short() {
+    if [[ "$HOST" == /* ]]; then SHORT=${HOST##*/}; elif [[ "$HOST" =~ ^[0-9.]+$ || "$HOST" == *:* ]]; then SHORT=$HOST; else SHORT=${HOST%%.*}; fi
+    SHORT=${SHORT//[^A-Za-z0-9_-]/-}
+    [[ "$PORT" == "${CONF[default_port]}" ]] || SHORT="$SHORT-$PORT"
+}
+
+# regex_array SETTING VALUE MIN: the glob list VALUE as a JSON array of anchored regular expressions (one per pattern).
+# Built in ONE place for every database and checked: the run stops (exit 3) when the array cannot be built, does not hold one
+# regex per pattern, or is empty where it must not be (schema_include: an empty list would match no schema at all).
+regex_array() {
+    local setting=$1 value=$2 min=$3 want got arr
+    want=$(list_words "$value" | grep -c '')
+    if (( want == 0 )); then
+        [[ -z "$(trim "$value")" ]] || die 3 "setting $setting = '$value' holds no pattern (only commas and spaces)"
+        (( min == 0 )) || die 3 "setting $setting holds no pattern, so no schema would match: list a pattern, * for every schema"
+    fi
+    arr=$(list_json "$value" | jq -c 'include "common"; map(glob2re)' -L "$LIBDIR" 2>"$TMP/regex.err") \
+        || die 3 "cannot turn setting $setting ($value) into regular expressions: $(head -n1 "$TMP/regex.err")"
+    jq -e --argjson want "$want" 'type == "array" and length == $want and all(.[]; type == "string" and length > 0)' <<<"$arr" >/dev/null 2>&1 \
+        || die 3 "internal check failed: setting $setting ($value) should give $want regular expression(s) but gave: ${arr:-nothing}"
+    printf '%s' "$arr"
+}
+
+# db_counts NAME FILE: one log line with what a database's facts hold, and a warning when a checked database holds no schema or no object
+db_counts() {
+    local name=$1 file=$2 n_s n_o n_h
+    log_info "database $name: $(jq -r '"\(.schemas | length) schemas, \(.relations | length) tables (with views and sequences), \(.functions | length) functions, \(.types | length) types, \(.default_acls | length) default-privilege entries, \((.fdws | length) + (.fservers | length) + (.foreign_tables | length)) foreign-data objects" + (if (.hidden_schemas | length) > 0 then "; \(.hidden_schemas | length) schemas left out by schema_include / schema_exclude (\(.hidden_schemas | join(", ")))" else "" end)' "$file")"
+    read -r n_s n_o n_h < <(jq -r '"\(.schemas | length) \((.relations | length) + (.functions | length) + (.types | length)) \(.hidden_schemas | length)"' "$file")
+    if (( n_s == 0 )); then
+        log_warn "database $name: checked, but 0 schemas were returned ($n_h left out by schema_include = ${CONF[schema_include]} and schema_exclude = ${CONF[schema_exclude]:-(none)}). Its schema, object, default and foreign-data levels are empty; run with --debug to keep the raw data"
+    elif (( n_o == 0 )); then
+        log_warn "database $name: checked, 0 objects (no tables, views, sequences, functions or types in its $n_s listed schemas)"
+    fi
+}
+
+# merge_dbfacts: one file {database name: its facts} from the per-database files of the checked databases, then proof that the keys
+# are exactly the checked databases. DBFILES and DBNAMES are in the same order.
+STATE=""; DBFILES=(); DBNAMES=(); SCHEMA_INC=""; SCHEMA_EXC=""
+merge_dbfacts() {
+    local names_json want got
+    if (( ${#DBNAMES[@]} > 0 )); then
+        names_json=$(printf '%s\n' "${DBNAMES[@]}" | jq -R . | jq -sc .)
+        jq -n --argjson names "$names_json" '[inputs] as $a | [range(0; $names | length)] | map({key: $names[.], value: $a[.]}) | from_entries' "${DBFILES[@]}" >"$TMP/dbfacts.json" 2>"$TMP/merge.err" \
+            || die 3 "cannot merge the per-database facts: $(head -n1 "$TMP/merge.err")"
+    else
+        names_json='[]'; echo '{}' >"$TMP/dbfacts.json"
+    fi
+    (( DEBUG )) && debug_dump
+    got=$(jq -c 'keys | sort' "$TMP/dbfacts.json" 2>/dev/null) || got="(unreadable)"
+    want=$(jq -c 'sort' <<<"$names_json")
+    [[ "$got" == "$want" ]] || die 3 "internal check failed: the merged facts cover $got but the checked databases are $want. No report was written; run again with --debug and look at the debug folder"
+    jq -e 'all(.[]; type == "object" and has("schemas") and has("relations") and has("foreign_tables"))' "$TMP/dbfacts.json" >/dev/null 2>&1 \
+        || die 3 "internal check failed: the merged facts of a checked database are not the inventory JSON. No report was written; run again with --debug"
+}
+
+# build_bundle OUTFILE ROLE_INCLUDE_JSON ROLE_EXCLUDE_JSON: the inventory (rows, database list, summary) from the facts; needs the BUNDLE_* globals
+BUNDLE_SCOPE=""; BUNDLE_STATUS=""; BUNDLE_OO=false; BUNDLE_COLLAPSE=false; BUNDLE_COLLECTED=""
+build_bundle() {
+    local out=$1 inc=$2 exc=$3
+    jq --argjson inc "$inc" --argjson exc "$exc" \
+       --argjson full "$(list_json "${CONF[full_access_roles]}")" --argjson masks "$(list_json "${CONF[mask_patterns]}")" \
+       --argjson scope "$BUNDLE_SCOPE" --argjson status "$BUNDLE_STATUS" --argjson owners_once "$BUNDLE_OO" \
+       --argjson collapse "$BUNDLE_COLLAPSE" --argjson names_max "${CONF[collapse_names_max]}" --slurpfile dbf "$TMP/dbfacts.json" -L "$LIBDIR" \
+       --arg role "$ROLE" --argjson with_public "$([[ $WITH_PUBLIC -eq 1 ]] && echo true || echo false)" \
+       --argjson target "$([[ -z "$OBJECT_SPEC" ]] && echo null || jq -nc --arg d "$OBJ_DB" --arg s "$OBJ_SCHEMA" --arg n "$OBJ_NAME" '{db: (if $d == "" then null else $d end), schema: $s, name: (if $n == "" then null else $n end)}')" \
+       --arg host "$HOST" --argjson port "$PORT" --arg collected "$BUNDLE_COLLECTED" \
+       -f "$LIBDIR/inventory.jq" "$TMP/facts.json" >"$out" 2>"$TMP/jq.err" \
+       || die 3 "could not build the inventory: $(head -n1 "$TMP/jq.err")"
+}
+
+# debug_dump: --debug. A debug folder under the output folder (mode 700, files 600) with what the run collected, so that a missing
+# level can be traced: raw per-database facts (secret option values masked), the merged facts, the schema filters as regular
+# expressions, the check results, counts, settings and tool versions. No password and no IAM token is ever written.
+DEBUG_DIR=""
+debug_dump() {
+    local i name safe
+    if [[ -z "$DEBUG_DIR" ]]; then
+        resolve_outdir; server_short
+        DEBUG_DIR="$OUTDIR_ABS/debug_${SHORT}_$(date '+%Y%m%d_%H%M%S')"
+        mkdir -p -- "$DEBUG_DIR" || die 4 "cannot create the debug folder $DEBUG_DIR"
+        chmod 700 -- "$DEBUG_DIR"
+        printf '%s\n' "$DEBUG_DIR" >"$STATE/debug_dir"
+        {
+            echo "pg_perms_inventory.sh --debug: what this run collected. No password or IAM token is in here; secret option values of"
+            echo "foreign servers, user mappings and role settings are masked (********). Everything else is raw catalog data."
+            echo
+            echo "versions.txt        script, psql, jq, bash, system"
+            echo "settings.txt        the settings in effect"
+            echo "scope.json          databases the run looked at, in report order"
+            echo "status.json         per database: checked (true/false) and the reason when not"
+            echo "schema_inc.json     schema_include as regular expressions (an empty list would match no schema)"
+            echo "schema_exc.json     schema_exclude as regular expressions"
+            echo "databases.json      which db_N_*.json file belongs to which database"
+            echo "db_N_*.json         raw facts of one checked database (lib/dbfacts.sql)"
+            echo "dbfacts.json        the same facts merged: {database name: facts}; keys must be the checked databases"
+            echo "facts_counts.json   sizes of the server-level facts"
+            echo "summary.json        the report summary and per-database counts"
+        } >"$DEBUG_DIR/README.txt"
+        {
+            echo "script:  pg_perms_inventory.sh $SCRIPT_VERSION"
+            echo "psql:    $(psql --version 2>&1 | head -n1)"
+            echo "jq:      $(jq --version 2>&1 | head -n1)"
+            echo "bash:    $BASH_VERSION"
+            echo "system:  $(uname -srm 2>/dev/null)"
+            echo "server:  $HOST port $PORT, login ${CONF[login]}, password from $PW_SOURCE (the value is not recorded)"
+            echo "LANG:    ${LANG:-}  LC_ALL: ${LC_ALL:-}"
+        } >"$DEBUG_DIR/versions.txt"
+        show_conf >"$DEBUG_DIR/settings.txt"
+        printf '%s\n' "$BUNDLE_SCOPE" >"$DEBUG_DIR/scope.json"
+        printf '%s\n' "$BUNDLE_STATUS" >"$DEBUG_DIR/status.json"
+        printf '%s\n' "$SCHEMA_INC" >"$DEBUG_DIR/schema_inc.json"
+        printf '%s\n' "$SCHEMA_EXC" >"$DEBUG_DIR/schema_exc.json"
+        jq -c '{roles: (.roles | length), memberships: (.memberships | length), databases: [.databases[].name], role_settings: ((.role_settings // []) | length)}' "$TMP/facts.json" >"$DEBUG_DIR/facts_counts.json" 2>/dev/null
+    fi
+    for i in "${!DBNAMES[@]}"; do
+        name=${DBNAMES[$i]}; safe=${name//[^A-Za-z0-9_-]/_}
+        cp -- "${DBFILES[$i]}" "$DEBUG_DIR/db_$((i + 1))_${safe:0:40}.json"
+    done
+    if (( ${#DBNAMES[@]} > 0 )); then
+        printf '%s\n' "${DBNAMES[@]}" | jq -R . | jq -sc 'to_entries | map({n: (.key + 1), name: .value})' >"$DEBUG_DIR/databases.json"
+    else
+        echo '[]' >"$DEBUG_DIR/databases.json"
+    fi
+    [[ ! -s "$TMP/dbfacts.json" ]] || cp -- "$TMP/dbfacts.json" "$DEBUG_DIR/dbfacts.json"
+    [[ ! -s "$TMP/bundle.json" ]] || jq '{summary, databases: [.databases[] | {name, checked, reason, n_schemas, n_tables, n_objects, n_defaults, n_fdw, n_hidden_schemas}]}' "$TMP/bundle.json" >"$DEBUG_DIR/summary.json" 2>/dev/null
+    chmod -R go-rwx -- "$DEBUG_DIR"
+    return 0
+}
+
 # run_server SPEC STATE_DIR: one server, start to finish. Always run in a subshell: it ends with exit, and the exit code is the
 # one a single-server run would have (0 ok, 5 some databases not checked, 1 / 3 / 4 failures). It leaves its bundle, its
 # header facts and the paths it wrote in STATE_DIR for the combined report and the e-mail.
 run_server() {
-    local spec=$1 STATE=$2
+    local spec=$1
+    STATE=$2
     split_server "$spec"; resolve_port
     TMP="$TMP/work_${STATE##*_}"; mkdir -p -- "$TMP" "$STATE" || die 4 "cannot create a temporary folder"
     local skip_json; skip_json=$(list_json "${CONF[skip_databases]}")
-    local auth_note="${CONF[auth]}"
-    if [[ "${CONF[auth]}" == iam ]]; then
-        IAM_TOKEN=$(iam_token "$(iam_region)") || exit $?
-        auth_note="IAM token (aws rds generate-db-auth-token, port $PORT)"
-    else
-        auth_note=".pgpass / PGPASSWORD"
-    fi
+    local masks_json; masks_json=$(list_json "${CONF[mask_patterns]}")
+    local auth_note
+    DBFILES=(); DBNAMES=()
+    case $PW_SOURCE in
+        "IAM token") iam_token "$(iam_region)"; auth_note="IAM token (aws rds generate-db-auth-token, port $PORT)" ;;
+        "--password") auth_note="--password (the value is never logged)" ;;
+        PGPASSWORD) auth_note="PGPASSWORD" ;;
+        *) auth_note=".pgpass" ;;
+    esac
     log_info "server $HOST:$PORT (port from $PORT_SRC)"
     log_info "auth: $auth_note (user ${CONF[login]})"
+    if [[ "${CONF[auth]}" == iam && "$PW_SOURCE" != "IAM token" ]]; then
+        log_info "auth = iam in the settings file is not used: $PW_SOURCE comes first (order: --password, PGPASSWORD, .pgpass, IAM token)"
+    fi
 
     # ---- server-level facts: --db is tried first; a database that refuses us falls back to maintenance_db
     local facts_db=${DB:-${CONF[maintenance_db]}} facts_ok=0
@@ -393,6 +590,11 @@ run_server() {
     (( facts_ok )) || die 3 "cannot read the catalogs of $HOST:$PORT (database $facts_db) as ${CONF[login]}: $SQL_ERR"
     jq -e 'type == "object" and has("roles") and has("databases")' "$TMP/facts.json" >/dev/null 2>&1 \
         || die 3 "unexpected answer from the server (not the inventory JSON)"
+    if jq -c -L "$LIBDIR" --argjson masks "$masks_json" 'include "common"; maskfacts($masks)' "$TMP/facts.json" >"$TMP/facts.masked" 2>/dev/null; then
+        mv -- "$TMP/facts.masked" "$TMP/facts.json"
+    else
+        die 3 "cannot prepare the server facts"
+    fi
     local version_short
     version_short=$(jq -r '.version | (capture("^(?<v>PostgreSQL [0-9.]+)") | .v) // .' "$TMP/facts.json")
     log_info "connected: $version_short (read-only transaction, statement_timeout=$(jq -r '.statement_timeout' "$TMP/facts.json"))"
@@ -417,11 +619,12 @@ run_server() {
     fi
     scope_label=$(jq -r 'if length == 1 then "database " + .[0] else "all databases (" + join(", ") + ")" end' <<<"$scope_json")
 
+    # ---- the schema filters as regular expressions: built once, checked, used for every database
+    SCHEMA_INC=$(regex_array schema_include "${CONF[schema_include]}" 1) || exit 3
+    SCHEMA_EXC=$(regex_array schema_exclude "${CONF[schema_exclude]}" 0) || exit 3
+    BUNDLE_SCOPE=$scope_json
     # ---- can the login connect to each database? Then read its schemas, objects, default privileges and foreign data
-    local schema_inc schema_exc
-    schema_inc=$(list_json "${CONF[schema_include]}" | jq -c 'include "common"; map(glob2re)' -L "$LIBDIR")
-    schema_exc=$(list_json "${CONF[schema_exclude]}" | jq -c 'include "common"; map(glob2re)' -L "$LIBDIR")
-    local status='{}' name reason ok allow i=0 dbfiles=() dbnames=()
+    local status='{}' name reason ok allow i=0
     while IFS= read -r name; do
         ok=true; reason=""
         allow=$(jq -r --arg n "$name" '.databases[] | select(.name == $n) | .allowconn' "$TMP/facts.json")
@@ -429,20 +632,27 @@ run_server() {
         elif ! run_sql "$name" "$LIBDIR/ping.sql" "$TMP/ping.out"; then ok=false; reason=$(short_reason "$SQL_ERR")
         else
             i=$((i + 1))
-            run_sql "$name" "$LIBDIR/dbfacts.sql" "$TMP/db_$i.json" -v "schema_inc=$schema_inc" -v "schema_exc=$schema_exc" \
+            run_sql "$name" "$LIBDIR/dbfacts.sql" "$TMP/db_$i.json" -v "schema_inc=$SCHEMA_INC" -v "schema_exc=$SCHEMA_EXC" \
                 || die 3 "connected to database $name, but could not read its objects as ${CONF[login]}: $SQL_ERR"
-            jq -e 'type == "object" and has("schemas") and has("foreign_tables")' "$TMP/db_$i.json" >/dev/null 2>&1 \
-                || die 3 "unexpected answer from the server for database $name (not the inventory JSON)"
-            dbfiles+=("$TMP/db_$i.json"); dbnames+=("$name")
+            jq -e 'type == "object" and has("schemas") and has("hidden_schemas") and has("foreign_tables")' "$TMP/db_$i.json" >/dev/null 2>&1 \
+                || die 3 "unexpected answer from the server for database $name (not the inventory JSON; is the lib folder from the same download as the script?)"
+            if jq -c -L "$LIBDIR" --argjson masks "$masks_json" 'include "common"; maskdb($masks)' "$TMP/db_$i.json" >"$TMP/db_$i.masked" 2>/dev/null; then
+                mv -- "$TMP/db_$i.masked" "$TMP/db_$i.json"
+            else
+                die 3 "cannot prepare the facts of database $name"
+            fi
+            db_counts "$name" "$TMP/db_$i.json"
+            DBFILES+=("$TMP/db_$i.json"); DBNAMES+=("$name")
         fi
         status=$(jq -c --arg n "$name" --argjson ok "$ok" --arg r "$reason" '. + {($n): {checked: $ok, reason: $r}}' <<<"$status")
     done < <(jq -r '.[]' <<<"$scope_json")
-    # one file: {database name: its facts}
-    if (( ${#dbfiles[@]} > 0 )); then
-        jq -n --argjson names "$(printf '%s\n' "${dbnames[@]}" | jq -R . | jq -sc .)" '[inputs] as $a | [range(0; $names | length)] | map({key: $names[.], value: $a[.]}) | from_entries' "${dbfiles[@]}" >"$TMP/dbfacts.json"
-    else
-        echo '{}' >"$TMP/dbfacts.json"
-    fi
+    BUNDLE_STATUS=$status
+    # every database has a check result, and the number of checked ones is the number of facts files
+    jq -e --argjson s "$status" 'all(.[]; $s[.] != null)' <<<"$scope_json" >/dev/null \
+        || die 3 "internal check failed: some databases have no check result"
+    jq -e --argjson n "${#DBNAMES[@]}" '[.[] | select(.checked)] | length == $n' <<<"$status" >/dev/null \
+        || die 3 "internal check failed: the number of checked databases differs from the number of fact files"
+    merge_dbfacts
     local nc; nc=$(jq -r '[to_entries[] | select(.value.checked | not) | "\(.key) (\(.value.reason))"] | join("; ")' <<<"$status")
     log_info "databases: $(jq -r --argjson s "$status" '[.[] | select($s[.].checked)] | "\(length) checked" + (if length > 0 then " (\(join(", ")))" else "" end)' <<<"$scope_json"); not checked: ${nc:-none}"
 
@@ -453,20 +663,28 @@ run_server() {
     [[ "${CONF[collapse_same_schema]}" == yes ]] && collapse=true
     log_info "role filters: include ${CONF[role_include]}; exclude ${CONF[role_exclude]:-(none)}; full access roles: ${CONF[full_access_roles]:-(none)}; owners_once=${CONF[owners_once]}"
     log_info "schema filters: include ${CONF[schema_include]}; exclude ${CONF[schema_exclude]:-(none)}; collapse_same_schema=${CONF[collapse_same_schema]}"
-    jq --argjson inc "$(list_json "${CONF[role_include]}")" --argjson exc "$(list_json "${CONF[role_exclude]}")" \
-       --argjson full "$(list_json "${CONF[full_access_roles]}")" --argjson masks "$(list_json "${CONF[mask_patterns]}")" \
-       --argjson scope "$scope_json" --argjson status "$status" --argjson owners_once "$owners_once" \
-       --argjson collapse "$collapse" --argjson names_max "${CONF[collapse_names_max]}" --slurpfile dbf "$TMP/dbfacts.json" -L "$LIBDIR" \
-       --arg role "$ROLE" --argjson with_public "$([[ $WITH_PUBLIC -eq 1 ]] && echo true || echo false)" \
-       --argjson target "$([[ -z "$OBJECT_SPEC" ]] && echo null || jq -nc --arg d "$OBJ_DB" --arg s "$OBJ_SCHEMA" --arg n "$OBJ_NAME" '{db: (if $d == "" then null else $d end), schema: $s, name: (if $n == "" then null else $n end)}')" \
-       --arg host "$HOST" --argjson port "$PORT" --arg collected "$collected" \
-       -f "$LIBDIR/inventory.jq" "$TMP/facts.json" >"$TMP/bundle.json" 2>"$TMP/jq.err" \
-       || die 3 "could not build the inventory: $(head -n1 "$TMP/jq.err")"
+    BUNDLE_OO=$owners_once; BUNDLE_COLLAPSE=$collapse; BUNDLE_COLLECTED=$collected
+    build_bundle "$TMP/bundle.json" "$(list_json "${CONF[role_include]}")" "$(list_json "${CONF[role_exclude]}")"
+    # rows the role filters left out: the same inventory once more with every role visible, and the difference
+    local hidden_json='{"total": 0}'
+    if [[ -n "${CONF[role_exclude]}" || "${CONF[role_include]}" != '*' ]]; then
+        build_bundle "$TMP/bundle_all_roles.json" '["*"]' '[]'
+        hidden_json=$(jq -nc --slurpfile a "$TMP/bundle_all_roles.json" --slurpfile b "$TMP/bundle.json" \
+            '($a[0].summary) as $x | ($b[0].summary) as $y
+             | {total: ($x.rows - $y.rows), server: ($x.server_rows - $y.server_rows), database: ($x.database_rows - $y.database_rows),
+                schema: ($x.schema_rows - $y.schema_rows), object: ($x.object_rows - $y.object_rows), default: ($x.default_rows - $y.default_rows),
+                fdw: ($x.fdw_rows - $y.fdw_rows)}') || die 3 "cannot count the rows left out by the role filters"
+        jq -c --argjson h "$(jq -c '.total' <<<"$hidden_json")" '.summary.hidden_by_roles = $h' "$TMP/bundle.json" >"$TMP/bundle.tmp" && mv -- "$TMP/bundle.tmp" "$TMP/bundle.json"
+    fi
+    (( DEBUG )) && debug_dump
+    # the facts of every checked database must have reached the inventory: say so loudly when they did not
+    jq -e '[.databases[] | select(.checked and .n_schemas == null)] | length == 0' "$TMP/bundle.json" >/dev/null 2>&1 \
+        || die 3 "internal check failed: the inventory was built without the facts of checked database(s): $(jq -r '[.databases[] | select(.checked and .n_schemas == null) | .name] | join(", ")' "$TMP/bundle.json"). No report was written; run again with --debug and look at the debug folder"
     if [[ -n "$OBJECT_SPEC" ]]; then
         local lk_err hint
         lk_err=$(jq -r '.lookup.error // empty' "$TMP/bundle.json")
         if [[ -n "$lk_err" ]]; then
-            hint=$(jq -nr -L "$LIBDIR" --arg s "$OBJ_SCHEMA" --argjson inc "$schema_inc" --argjson exc "$schema_exc" \
+            hint=$(jq -nr -L "$LIBDIR" --arg s "$OBJ_SCHEMA" --argjson inc "$SCHEMA_INC" --argjson exc "$SCHEMA_EXC" \
                 'include "common"; if any($exc[]; . as $re | $s | test($re)) then " (the settings file hides this schema: schema_exclude)" elif (any($inc[]; . as $re | $s | test($re)) | not) then " (the settings file does not list this schema: schema_include)" else "" end')
             die 1 "--object $OBJECT_SPEC: $lk_err$hint"
         fi
@@ -478,15 +696,16 @@ run_server() {
         '{view_label: $view, version_short: $v, generated_utc: $utc, scope_label: $scope, role_include: $ri, role_exclude: $re, schema_include: $si, schema_exclude: $se}')
     log_info "roles: $(jq -r '.summary | "\(.roles) (\(.logins) logins, \(.groups) group roles)"' "$TMP/bundle.json"); PUBLIC grants always included"
     log_info "rows: $(jq -r '.summary | "server \(.server_rows), database \(.database_rows), schema \(.schema_rows), object \(.object_rows), default \(.default_rows), fdw \(.fdw_rows)"' "$TMP/bundle.json"); total $(jq -r '.summary.rows' "$TMP/bundle.json") (need SET ROLE: $(jq -r '.summary.needs_set_role' "$TMP/bundle.json")); grouped by role, object and access path"
+    if [[ "$(jq -r '.total' <<<"$hidden_json")" != 0 ]]; then
+        log_info "left out by role_include / role_exclude: $(jq -r '"\(.total) rows (server \(.server), database \(.database), schema \(.schema), object \(.object), default \(.default), fdw \(.fdw))"' <<<"$hidden_json"); set role_exclude empty to see them"
+    fi
+    [[ "$(jq -r '.summary.hidden_schemas' "$TMP/bundle.json")" == 0 ]] \
+        || log_info "left out by schema_include / schema_exclude: $(jq -r '.summary.hidden_schemas' "$TMP/bundle.json") schemas (see the database lines above)"
 
     # ---- write the files
-    local outdir=${CONF[output_dir]} base short fmt
-    mkdir -p -- "$outdir" || die 4 "cannot create the output folder $outdir"
-    outdir=$(cd -- "$outdir" && pwd -P) || die 4 "cannot open the output folder ${CONF[output_dir]}"
-    if [[ "$HOST" == /* ]]; then short=${HOST##*/}; elif [[ "$HOST" =~ ^[0-9.]+$ || "$HOST" == *:* ]]; then short=$HOST; else short=${HOST%%.*}; fi
-    short=${short//[^A-Za-z0-9_-]/-}
-    [[ "$PORT" == "${CONF[default_port]}" ]] || short="$short-$PORT"
-    base="$outdir/${CONF[output_prefix]}_${short}${VIEW_TAG:+_$VIEW_TAG}_${stamp}"
+    local base fmt
+    resolve_outdir; server_short
+    base="$OUTDIR_ABS/${CONF[output_prefix]}_${SHORT}${VIEW_TAG:+_$VIEW_TAG}_${stamp}"
     local -a written=()
     while IFS= read -r fmt; do
         case $fmt in
@@ -503,6 +722,9 @@ run_server() {
     if (( ! MULTI )); then
         printf 'Output (%d file%s):\n' "${#written[@]}" "$([[ ${#written[@]} -eq 1 ]] || echo s)"
         printf '  %s\n' "${written[@]}"
+    fi
+    if (( DEBUG )) && command -v tar >/dev/null 2>&1; then
+        tar -C "$OUTDIR_ABS" -czf "$DEBUG_DIR.tar.gz" "$(basename -- "$DEBUG_DIR")" 2>/dev/null && chmod 600 -- "$DEBUG_DIR.tar.gz"
     fi
     if [[ "$(jq -r '.summary.not_checked' "$TMP/bundle.json")" != 0 ]]; then
         log_warn "some databases could not be checked: ${nc}"
@@ -571,6 +793,8 @@ send_mail() {
 
 main() {
     parse_args "$@"
+    [[ -r "$LIBDIR/facts.sql" && -r "$LIBDIR/dbfacts.sql" && -r "$LIBDIR/inventory.jq" ]] \
+        || die 1 "cannot find the lib folder ($LIBDIR): keep pg_perms_inventory.sh and the lib folder together, from the same download"
     CONF_FILE=${CONF_FILE:-$SCRIPT_DIR/pg_perms_inventory.conf}
     (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) )) || die 1 "bash 4.4 or newer is required"
     command -v jq >/dev/null 2>&1 || die 1 "jq is required (jq 1.6 or newer)"
@@ -595,6 +819,11 @@ main() {
     fi
     (( ALL_DBS )) || [[ -n "$DB" ]] || die 1 "give --db NAME or --all-dbs (see --help)"
     command -v psql >/dev/null 2>&1 || die 1 "psql is required"
+    if (( PW_CLI )); then
+        (( PW_HAS_VALUE )) || ask_password
+        set_password
+    fi
+    PW_SOURCE=$(password_source)
     local skip_json; skip_json=$(list_json "${CONF[skip_databases]}")
     if [[ -n "$DB" ]] && jq -e --arg d "$DB" 'index($d) != null' <<<"$skip_json" >/dev/null; then
         die 1 "--db $DB is listed in skip_databases in the settings file"
@@ -618,15 +847,15 @@ main() {
         if (( rc == 0 || rc == 5 )); then
             (( rc == 5 )) && (( worst < 5 )) && worst=5
             mapfile -t -O "${#all_paths[@]}" all_paths <"$state/paths"
-            jq -nc --arg label "$spec" --slurpfile b "$state/bundle.json" --slurpfile m "$state/meta.json" \
-                '{label: $label, status: "ok", reason: "", version: $m[0].version, bundle: $b[0]}' >"$state/entry.json"
+            jq -nc --arg lab "$spec" --slurpfile b "$state/bundle.json" --slurpfile m "$state/meta.json" \
+                '{label: $lab, status: "ok", reason: "", version: $m[0].version, bundle: $b[0]}' >"$state/entry.json"
         else
             (( rc == 4 )) && exit 4
             unreachable=$((unreachable + 1)); worst=6
             reason=$(grep -h '^pg_perms_inventory.sh:' "$state/err" | tail -n1); reason=${reason#pg_perms_inventory.sh: }
             reason=${reason:-the run ended with exit code $rc}
-            jq -nc --arg label "$spec" --arg reason "$reason" --arg st "$([[ $rc == 3 ]] && echo unreachable || echo failed)" \
-                '{label: $label, status: $st, reason: $reason, version: "", bundle: null}' >"$state/entry.json"
+            jq -nc --arg lab "$spec" --arg reason "$reason" --arg st "$([[ $rc == 3 ]] && echo unreachable || echo failed)" \
+                '{label: $lab, status: $st, reason: $reason, version: "", bundle: null}' >"$state/entry.json"
             log_warn "server $spec could not be read (exit code $rc): $reason"
         fi
         entries+=("$state/entry.json")
@@ -701,4 +930,18 @@ main() {
     exit 0
 }
 
-main "$@"
+# --password VALUE must not appear in a "bash -x" trace: the value is taken out of the argument list here, with tracing off, before
+# anything is traced with the arguments. (The process list still shows what the shell was started with: --password with no value asks instead.)
+XT_WAS_ON=0; [[ $- == *x* ]] && XT_WAS_ON=1
+{ set +x; } 2>/dev/null
+ARGS=()
+while (( $# )); do
+    case $1 in
+        --password)   PW_HAS_VALUE=0; ARGS+=(--password); shift
+                      if (( $# )) && [[ "$1" != -* ]]; then PW_VALUE=$1; PW_HAS_VALUE=1; shift; fi ;;
+        --password=*) PW_VALUE=${1#--password=}; PW_HAS_VALUE=1; ARGS+=(--password); shift ;;
+        *)            ARGS+=("$1"); shift ;;
+    esac
+done
+(( XT_WAS_ON )) && set -x
+main ${ARGS[@]+"${ARGS[@]}"}

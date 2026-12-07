@@ -55,3 +55,47 @@ jobs:
           PG_BINDIR: /usr/lib/postgresql/${{ matrix.a }}/bin
           PG_BINDIR_B: /usr/lib/postgresql/${{ matrix.b }}/bin
         run: tests/run_tests.sh
+
+  # The tools that run on the DBA's jump box are not the ones the servers come with: a psql client newer than the server (18 against 14),
+  # jq 1.8 (newest) and jq 1.6 (oldest supported). These jobs pin them, check what is really on the PATH, then run the same suite.
+  tests-tools:
+    runs-on: ubuntu-latest
+    needs: shellcheck
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { a: 14, b: 14, psql: 18, jq: "1.8.2", jq_asset: jq-linux-amd64, jq_sha: b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f }
+          - { a: 17, b: 17, psql: 18, jq: "1.8.2", jq_asset: jq-linux-amd64, jq_sha: b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f }
+          - { a: 14, b: 17, psql: 18, jq: "1.8.2", jq_asset: jq-linux-amd64, jq_sha: b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f }
+          - { a: 14, b: 14, psql: 14, jq: "1.6",   jq_asset: jq-linux64,     jq_sha: af986793a515d500ab2d35f8d2aecd656e764504b789b66d7e1a0b727a124c44 }
+    name: tools (psql ${{ matrix.psql }} client, jq ${{ matrix.jq }}; servers ${{ matrix.a }} and ${{ matrix.b }})
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the servers and the psql ${{ matrix.psql }} client (PGDG)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          pkgs="postgresql-${{ matrix.a }} postgresql-client-${{ matrix.psql }}"
+          if [ "${{ matrix.a }}" != "${{ matrix.b }}" ]; then pkgs="$pkgs postgresql-${{ matrix.b }}"; fi
+          sudo apt-get install -y $pkgs
+          sudo systemctl stop postgresql || true
+      - name: Install jq ${{ matrix.jq }} (checksum checked)
+        run: |
+          mkdir -p "$HOME/tools"
+          curl -fsSL -o "$HOME/tools/jq" "https://github.com/jqlang/jq/releases/download/jq-${{ matrix.jq }}/${{ matrix.jq_asset }}"
+          echo "${{ matrix.jq_sha }}  $HOME/tools/jq" | sha256sum -c -
+          chmod +x "$HOME/tools/jq"
+          echo "$HOME/tools" >> "$GITHUB_PATH"
+          echo "/usr/lib/postgresql/${{ matrix.psql }}/bin" >> "$GITHUB_PATH"
+      - name: Versions (the pinned tools must be the ones on the PATH)
+        run: |
+          jq --version; psql --version; command -v jq psql
+          [ "$(jq --version)" = "jq-${{ matrix.jq }}" ]
+          psql --version | grep -q "PostgreSQL) ${{ matrix.psql }}\."
+      - name: Test suite
+        env:
+          PG_BINDIR: /usr/lib/postgresql/${{ matrix.a }}/bin
+          PG_BINDIR_B: /usr/lib/postgresql/${{ matrix.b }}/bin
+        run: tests/run_tests.sh
