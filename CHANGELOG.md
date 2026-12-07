@@ -2,7 +2,9 @@
 
 Plain-English features for each published release. The What's new page is built from this file.
 
-## Unreleased
+## 1.0.1
+
+Released 7 Dec 2026 (IST).
 
 - `--debug`: keeps the raw results of a run in a folder `debug_<server>_<timestamp>/` in the output folder (mode 700, files 600; also a `.tar.gz`) and prints its full path: versions (never a password), settings, the databases and their status, `schema_include` / `schema_exclude` as regular expressions, the raw facts of each database, the merged `dbfacts.json`, and the summary with per-database counts. The temporary folder is kept too. Secret option values stay masked.
 - Loud checks: the facts of all databases, `schema_include` and `schema_exclude` are built in one place and checked before the report is written. The script stops with exit 3 and a plain message if the merged facts do not cover exactly the checked databases, a regular-expression list is empty or has the wrong length, or a checked database is missing from the built inventory. The log has one line of counts per database (schemas, tables, functions, types, default privileges, foreign-data objects) and a warning when a checked database returns 0 schemas or 0 objects.
