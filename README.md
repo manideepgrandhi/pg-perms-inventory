@@ -61,7 +61,7 @@ If any database is not checked the reports are still written and the exit code i
 
 ## Requirements
 
-`bash` 4.4 or newer, `psql` and `jq` 1.6 or newer. The AWS CLI only with `auth = iam`. The test suite runs with jq 1.6, 1.7 and 1.8 and with psql 14, 17 and 18 (a newer `psql` than the server is fine). The lib folder (`lib/`) must stay next to the script, from the same download; the script may be started through a symbolic link. The script installs nothing and writes only the report files.
+`bash` 4.4 or newer (Linux, or Git Bash on Windows: see below), `psql` and `jq` 1.6 or newer. The AWS CLI only with `auth = iam`. The test suite runs with jq 1.6, 1.7 and 1.8 and with psql 14, 17 and 18 (a newer `psql` than the server is fine). The lib folder (`lib/`) must stay next to the script, from the same download; the script may be started through a symbolic link. The script installs nothing and writes only the report files.
 
 ## Quick start
 
@@ -165,6 +165,30 @@ In the full HTML report, a role name that has members is marked with an arrow (G
 Set `email = yes` (or give `--email`; `--no-email` turns it off for one run) and fill `alert_emails` (recipients, comma-separated), optionally `alert_from` and `mail_command`. After the reports are written the script sends one message: rows by level, how many need SET ROLE, which databases were not checked, which servers were not read, and the full paths of the reports; for a several-server run, the combined report. It uses the mail program on the box: `mail_command` (one command or path, no arguments), or the first of `sendmail`, `/usr/sbin/sendmail`, `/usr/lib/sendmail`, `mail`, `mailx`. With `sendmail` (a command whose name starts with `sendmail`) the message is a complete MIME mail with the reports attached; any other command is run as `COMMAND -s SUBJECT [-r FROM] RECIPIENTS` and gets the text only. The reports hold no password or secret value (masking), so the mail does not either. If sending fails (no mail program, or it exits with an error) the reports stay, a warning says why, and the exit code is **7**.
 
 Password sources, in order: `--password`, `PGPASSWORD`, then `.pgpass` (`PGPASSFILE`) (see *Password*). With `auth = iam` the script asks the AWS CLI for a token with `aws rds generate-db-auth-token --hostname HOST --port PORT --username LOGIN --region REGION` for **that server's port**, and uses it as the password. The token is never printed. Use `sslmode` `require` or stronger with IAM.
+
+## Running on Windows (Git Bash)
+
+The same script runs in **Git Bash** on Windows and on Linux, with the same output. What you need in Git Bash: `psql.exe` and `jq.exe` on the `PATH` (jq 1.6 or newer), and the script together with its `lib` folder.
+
+```bash
+export PATH="$PATH:/c/Program Files/PostgreSQL/17/bin"      # psql.exe (add the line to ~/.bashrc to keep it)
+./pg_perms_inventory.sh --check-conf --server orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com --all-dbs
+./pg_perms_inventory.sh --server orders-prd.cluster-xxxx.us-east-1.rds.amazonaws.com --all-dbs -o /c/Users/me/Documents/pg-reports
+```
+
+What the script does for you, and what to know:
+
+- **CR+LF from `jq.exe` / `psql.exe`.** Windows programs can end every output line with a carriage return. The script strips it from everything `jq` prints (and from the `psql` error text and the IAM token), so a database is never read as `mydb<CR>` (that was `internal check failed: some databases have no check result`). The reports have LF line ends; Excel opens the CSV as it is.
+- **Line ends of the files.** `.gitattributes` keeps the script, `lib/`, the settings file and the SQL at LF, so a `git clone` with `core.autocrlf=true` still gives a script bash can run. Download the zip from a release if you do not use git. A settings file or servers file saved by Notepad with CR+LF is read fine.
+- **Folders.** `-o`, `--conf`, `--servers-file` and the settings `output_dir` / `servers_file` accept `C:\folder`, `C:/folder` or `/c/folder`. After the output list, a line `Windows folder: C:\...` shows the folder the way Explorer writes it (the file paths above it are Git Bash paths: `/c/Users/me/...` is `C:\Users\me\...`).
+- **Password.** `--password VALUE`, `PGPASSWORD`, `~/.pgpass` and `PGPASSFILE` all work. `psql.exe` does not read `~/.pgpass` by itself (it looks in `%APPDATA%\postgresql\pgpass.conf`), so the script points it at `~/.pgpass`. `psql` never stops to ask for a password inside the script (`-w`). `--password` with no value asks on the terminal; in a Git Bash window that is a real terminal, in a pipe or a scheduled task it is not (use `--password VALUE` or `PGPASSWORD`).
+- **Names with accents.** The script asks `psql.exe` for UTF-8 (`PGCLIENTENCODING`), whatever the Windows code page is, so role and database names with accents come back unchanged.
+- **TLS.** For `sslmode = verify-ca` / `verify-full`, `psql.exe` looks for the root certificate in `%APPDATA%\postgresql\root.crt`; or set `PGSSLROOTCERT`.
+- **E-mail** (`email = yes`) needs `sendmail` or `mail`, which Git Bash does not have; set `mail_command` to a command that reads a message on standard input, or use the reports from the output folder.
+- **What is not changed on Windows:** file modes (`chmod 600`) have no effect on NTFS, so the debug folder is private only through your user profile's permissions.
+- If it still fails, run it with `--debug` and look at `scope.json` and `versions.txt` in the debug folder (`cat -A scope.json` shows a stray carriage return as `^M`).
+
+Tested in CI on `windows-latest` (Git Bash, PostgreSQL 17, jq 1.8) and on Linux (PostgreSQL 14 to 17; jq 1.6, 1.7, 1.8): `tests/windows_smoke.sh` runs the script under Git Bash against a real server; the Linux suite also puts a CR+LF layer in front of `jq` and `psql` to prove the CR handling.
 
 ## Audit login
 
@@ -282,7 +306,7 @@ No password or IAM token is in the folder. Values of secret-looking options of f
 
 ### Exit 3: `internal check failed`
 
-The script cross-checks its own steps and refuses to write a report that would silently lack data: the merged facts must cover exactly the checked databases, every regular-expression list must have the expected entries, and every checked database must be in the built inventory. A failure says which check, writes no report, and `--debug` keeps the evidence.
+The script cross-checks its own steps and refuses to write a report that would silently lack data: the merged facts must cover exactly the checked databases, every regular-expression list must have the expected entries, and every checked database must be in the built inventory. A failure says which check, writes no report, and `--debug` keeps the evidence. The message names the databases that have no result and shows the names the run went through (`printf %q` style: a stray carriage return would show as `\r`); on Windows that was the symptom of a CR from `jq.exe`, which is now stripped (see Running on Windows).
 
 ### Authentication
 
@@ -309,7 +333,8 @@ Code 1 also covers an unknown role, database, schema or object for `--role` / `-
 tests/run_tests.sh                       # needs psql, jq, python3, openssl and PostgreSQL server binaries
 PG_BINDIR=/usr/lib/postgresql/17/bin PG_BINDIR_B=/usr/lib/postgresql/14/bin tests/run_tests.sh   # two different versions
 PYTHON_PLAYWRIGHT=/path/to/python CHROME=/usr/bin/google-chrome tests/run_tests.sh               # also drive the HTML in a browser
-shellcheck pg_perms_inventory.sh tests/run_tests.sh
+tests/windows_smoke.sh                   # one throw-away server; runs on Linux and in Git Bash (PG_BINDIR = the bin folder of the server)
+shellcheck pg_perms_inventory.sh tests/run_tests.sh tests/windows_smoke.sh
 ```
 
 The suite also covers the views, several servers and e-mail (a stand-in `sendmail` / `mailx` saves the message; nothing is sent).

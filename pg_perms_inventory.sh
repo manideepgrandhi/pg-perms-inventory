@@ -46,6 +46,35 @@ SCRIPT_DIR=$(cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd -P)
 LIBDIR="$SCRIPT_DIR/lib"
 umask 077
 
+# ---- Windows (Git Bash / MSYS2 / Cygwin). The same script runs there with the native jq.exe, psql.exe and aws.exe.
+# Those programs can end every output line with CR+LF; a "while read" or "mapfile" then keeps the CR as part of the value.
+# IS_WINDOWS: running under Git Bash. STRIP_CR: take the CR out of everything jq prints. It is on under Git Bash, on when a one-line
+# probe shows that the jq on the PATH prints CR (for example a Windows jq.exe started from WSL), or when PG_PERMS_STRIP_CR=1 is set.
+# The jq function keeps jq's own exit code (jq -e relies on it).
+case $(uname -s 2>/dev/null) in MINGW*|MSYS*|CYGWIN*) IS_WINDOWS=1 ;; *) IS_WINDOWS=0 ;; esac
+STRIP_CR=$IS_WINDOWS; [[ "${PG_PERMS_STRIP_CR:-}" == 1 ]] && STRIP_CR=1
+if (( ! STRIP_CR )) && command -v jq >/dev/null 2>&1 && [[ "$(command jq -n -r '"x"' 2>/dev/null | od -An -c)" == *'\r'* ]]; then STRIP_CR=1; fi
+if (( STRIP_CR )); then
+    jq() { local rc; command jq "$@" | tr -d '\r'; rc=${PIPESTATUS[0]}; return "$rc"; }
+fi
+# to_posix PATH: a Windows path typed as C:\x or C:/x becomes /c/x for bash; every other path is returned as it is
+to_posix() {
+    if [[ "$1" =~ ^[A-Za-z]:[\\/] ]] && command -v cygpath >/dev/null 2>&1; then cygpath -u -- "$1"; else printf '%s' "$1"; fi
+}
+# win_path PATH: the Windows form (C:\x) of a path, only on Windows; empty elsewhere
+win_path() { (( IS_WINDOWS )) && command -v cygpath >/dev/null 2>&1 && cygpath -w -- "$1"; return 0; }
+# setup_pgpass: psql.exe is a Windows program. It does not read ~/.pgpass (it looks for %APPDATA%\postgresql\pgpass.conf), so point it
+# at ~/.pgpass, and give it a PGPASSFILE that is written in the Windows way.
+setup_pgpass() {
+    (( IS_WINDOWS )) && command -v cygpath >/dev/null 2>&1 || return 0
+    if [[ -z "${PGPASSFILE:-}" ]]; then
+        [[ -f "${HOME:-}/.pgpass" ]] || return 0
+        PGPASSFILE="$HOME/.pgpass"
+    fi
+    [[ "$PGPASSFILE" == /* ]] || return 0
+    PGPASSFILE=$(cygpath -w -- "$PGPASSFILE"); export PGPASSFILE
+}
+
 # ---------------------------------------------------------------------------- messages
 log_info() { printf '%s [INFO] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >&2; }
 log_warn() { printf '%s [WARN] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >&2; }
@@ -367,6 +396,7 @@ ask_password() {
     xtrace_off
     local ok=0
     IFS= read -rs -p "Password for ${CONF[login]}: " PW_VALUE && ok=1
+    PW_VALUE=${PW_VALUE//$'\r'/}   # a Windows terminal can end the line with CR
     printf '\n' >&2
     [[ -n "$PW_VALUE" ]] || ok=0
     xtrace_back
@@ -389,7 +419,8 @@ iam_token() {
     local args=(rds generate-db-auth-token --hostname "$HOST" --port "$PORT" --username "${CONF[login]}" --region "$region")
     [[ -n "${CONF[aws_profile]}" ]] && args+=(--profile "${CONF[aws_profile]}")
     xtrace_off
-    PW_VALUE=$(aws "${args[@]}" 2>"$TMP/aws.err") || { xtrace_back; die 3 "could not get an IAM token: $(head -n1 "$TMP/aws.err")"; }
+    PW_VALUE=$(aws "${args[@]}" 2>"$TMP/aws.err") || { xtrace_back; die 3 "could not get an IAM token: $(head -n1 "$TMP/aws.err" | tr -d '\r')"; }
+    PW_VALUE=${PW_VALUE//$'\r'/}   # aws.exe ends its line with CR+LF
     [[ -n "$PW_VALUE" ]] || { xtrace_back; die 3 "the AWS CLI returned an empty IAM token"; }
     xtrace_back
     set_password
@@ -401,12 +432,13 @@ run_sql() {
     local db=$1 sqlfile=$2 out=$3 rc
     shift 3
     local -a env=(PGHOST="$HOST" PGPORT="$PORT" PGUSER="${CONF[login]}" PGDATABASE="$db" PGSSLMODE="${CONF[sslmode]}"
-        PGCONNECT_TIMEOUT="${CONF[connect_timeout]}" PGAPPNAME=pg_perms_inventory
+        PGCONNECT_TIMEOUT="${CONF[connect_timeout]}" PGAPPNAME=pg_perms_inventory PGCLIENTENCODING=UTF8
         PGOPTIONS="-c default_transaction_read_only=on -c statement_timeout=${CONF[statement_timeout]}")
     env "${env[@]}" psql -X -q -At -w -v ON_ERROR_STOP=1 -v "stmt_timeout=${CONF[statement_timeout]}" "$@" -f "$sqlfile" >"$out" 2>"$TMP/psql.err"
     rc=$?
     if (( rc != 0 )); then
         SQL_ERR=$(grep -m1 -E '^(psql: error|ERROR|FATAL)' "$TMP/psql.err" || head -n1 "$TMP/psql.err")
+        SQL_ERR=${SQL_ERR//$'\r'/}   # psql.exe ends its lines with CR+LF
         SQL_ERR=${SQL_ERR:-psql failed (exit $rc)}
         return 1
     fi
@@ -470,7 +502,7 @@ regex_array() {
 db_counts() {
     local name=$1 file=$2 n_s n_o n_h
     log_info "database $name: $(jq -r '"\(.schemas | length) schemas, \(.relations | length) tables (with views and sequences), \(.functions | length) functions, \(.types | length) types, \(.default_acls | length) default-privilege entries, \((.fdws | length) + (.fservers | length) + (.foreign_tables | length)) foreign-data objects" + (if (.hidden_schemas | length) > 0 then "; \(.hidden_schemas | length) schemas left out by schema_include / schema_exclude (\(.hidden_schemas | join(", ")))" else "" end)' "$file")"
-    read -r n_s n_o n_h < <(jq -r '"\(.schemas | length) \((.relations | length) + (.functions | length) + (.types | length)) \(.hidden_schemas | length)"' "$file")
+    read -r n_s n_o n_h < <(jq -r '"\(.schemas | length) \((.relations | length) + (.functions | length) + (.types | length)) \(.hidden_schemas | length)"' "$file" | tr -d '\r')
     if (( n_s == 0 )); then
         log_warn "database $name: checked, but 0 schemas were returned ($n_h left out by schema_include = ${CONF[schema_include]} and schema_exclude = ${CONF[schema_exclude]:-(none)}). Its schema, object, default and foreign-data levels are empty; run with --debug to keep the raw data"
     elif (( n_o == 0 )); then
@@ -544,8 +576,8 @@ debug_dump() {
         } >"$DEBUG_DIR/README.txt"
         {
             echo "script:  pg_perms_inventory.sh $SCRIPT_VERSION"
-            echo "psql:    $(psql --version 2>&1 | head -n1)"
-            echo "jq:      $(jq --version 2>&1 | head -n1)"
+            echo "psql:    $(psql --version 2>&1 | head -n1 | tr -d '\r')"
+            echo "jq:      $(jq --version 2>&1 | head -n1 | tr -d '\r')"
             echo "bash:    $BASH_VERSION"
             echo "system:  $(uname -srm 2>/dev/null)"
             echo "server:  $HOST port $PORT, login ${CONF[login]}, password from $PW_SOURCE (the value is not recorded)"
@@ -647,7 +679,10 @@ run_server() {
     BUNDLE_SCOPE=$scope_json
     # ---- can the login connect to each database? Then read its schemas, objects, default privileges and foreign data
     local status='{}' name reason ok allow i=0
+    local -a seen_names=()
     while IFS= read -r name; do
+        name=${name%$'\r'}   # a CR from jq.exe would make "mydb" and "mydb<CR>" two different databases
+        seen_names+=("$name")
         ok=true; reason=""
         allow=$(jq -r --arg n "$name" '.databases[] | select(.name == $n) | .allowconn' "$TMP/facts.json")
         if [[ "$allow" != true ]]; then ok=false; reason="the database does not allow connections (datallowconn is off)"
@@ -670,8 +705,12 @@ run_server() {
     done < <(jq -r '.[]' <<<"$scope_json")
     BUNDLE_STATUS=$status
     # every database has a check result, and the number of checked ones is the number of facts files
-    jq -e --argjson s "$status" 'all(.[]; $s[.] != null)' <<<"$scope_json" >/dev/null \
-        || die 3 "internal check failed: some databases have no check result"
+    local missing
+    missing=$(jq -r --argjson s "$status" '[.[] | select($s[.] == null) | tojson] | join(", ")' <<<"$scope_json") \
+        || die 3 "internal check failed: cannot compare the database list with the check results"
+    if [[ -n "$missing" ]]; then
+        die 3 "internal check failed: no check result for database(s) $missing. The names this run went through were: $(printf '%q ' "${seen_names[@]}")(a stray carriage return would show as \\r; if so, send the --debug folder)"
+    fi
     jq -e --argjson n "${#DBNAMES[@]}" '[.[] | select(.checked)] | length == $n' <<<"$status" >/dev/null \
         || die 3 "internal check failed: the number of checked databases differs from the number of fact files"
     merge_dbfacts
@@ -753,6 +792,7 @@ run_server() {
     if (( ! MULTI )); then
         printf 'Output (%d file%s):\n' "${#written[@]}" "$([[ ${#written[@]} -eq 1 ]] || echo s)"
         printf '  %s\n' "${written[@]}"
+        [[ -z "$(win_path "$OUTDIR_ABS")" ]] || printf 'Windows folder: %s\n' "$(win_path "$OUTDIR_ABS")"
     fi
     if (( DEBUG )) && command -v tar >/dev/null 2>&1; then
         tar -C "$OUTDIR_ABS" -czf "$DEBUG_DIR.tar.gz" "$(basename -- "$DEBUG_DIR")" 2>/dev/null && chmod 600 -- "$DEBUG_DIR.tar.gz"
@@ -826,11 +866,12 @@ main() {
     parse_args "$@"
     [[ -r "$LIBDIR/facts.sql" && -r "$LIBDIR/dbfacts.sql" && -r "$LIBDIR/inventory.jq" && -r "$LIBDIR/members.jq" ]] \
         || die 1 "cannot find the lib folder ($LIBDIR): keep pg_perms_inventory.sh and the lib folder together, from the same download"
-    CONF_FILE=${CONF_FILE:-$SCRIPT_DIR/pg_perms_inventory.conf}
+    CONF_FILE=$(to_posix "${CONF_FILE:-$SCRIPT_DIR/pg_perms_inventory.conf}")
     (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) )) || die 1 "bash 4.4 or newer is required"
     command -v jq >/dev/null 2>&1 || die 1 "jq is required (jq 1.6 or newer)"
     load_conf "$CONF_FILE"
     apply_cli
+    CONF[output_dir]=$(to_posix "${CONF[output_dir]}"); CONF[servers_file]=$(to_posix "${CONF[servers_file]}")   # C:\folder typed on Windows
     validate_conf
     [[ -z "$OBJECT_SPEC" ]] || parse_object "$OBJECT_SPEC"
     # --server wins over the servers_file setting; --servers-file on the command line replaces --server's absence
@@ -855,11 +896,13 @@ main() {
         (( PW_HAS_VALUE )) || ask_password
         set_password
     fi
+    setup_pgpass
     PW_SOURCE=$(password_source)
     local skip_json; skip_json=$(list_json "${CONF[skip_databases]}")
     if [[ -n "$DB" ]] && jq -e --arg d "$DB" 'index($d) != null' <<<"$skip_json" >/dev/null; then
         die 1 "--db $DB is listed in skip_databases in the settings file"
     fi
+    [[ -z "${TMPDIR:-}" ]] || TMPDIR=$(to_posix "$TMPDIR")
     TMP=$(mktemp -d "${TMPDIR:-/tmp}/pg_perms_inventory.XXXXXX") || die 4 "cannot create a temporary folder"
     MULTI=$multi
     (( multi )) || SERVER_LIST=("$SERVER")
@@ -920,6 +963,7 @@ main() {
         summary_json=$(jq -c '.summary' "$TMP/combined.json")
         printf 'Output (%d per-server file%s, %d combined):\n' "${#all_paths[@]}" "$([[ ${#all_paths[@]} -eq 1 ]] || echo s)" "${#written[@]}"
         printf '  %s\n' "${all_paths[@]}" "${written[@]}"
+        [[ -z "$(win_path "$outdir")" ]] || printf 'Windows folder: %s\n' "$(win_path "$outdir")"
         log_info "servers: $(( ${#SERVER_LIST[@]} - unreachable )) read, $unreachable not read; rows $(jq -r '.rows' <<<"$summary_json"); combined report written"
         (( unreachable == 0 )) || log_warn "$unreachable of ${#SERVER_LIST[@]} servers could not be read: $(jq -r '[.servers[] | select(.status != "ok") | "\(.label) (\(.reason))"] | join("; ")' "$TMP/combined.json")"
         all_paths=("${written[@]}")
