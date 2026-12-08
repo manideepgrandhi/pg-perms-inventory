@@ -81,7 +81,7 @@ cp pg_perms_inventory.conf my.conf          # optional: the file next to the scr
 | `--servers-file FILE` | Several servers, instead of `--server` (see *Several servers*). |
 | `--role NAME` / `--with-public` | Only that role's rows, own and inherited, at every level; with `--with-public` the PUBLIC rows too (see *Views*). |
 | `--object SPEC` | Who can reach a schema or an object, and how (see *Views*). |
-| `--members-of NAME` | Who is a member of a role, directly or through other roles, with risky and stale flags (see *Role members*). One server only. |
+| `--members-of NAME` | Who is a member of a role, and every role it belongs to, directly or through other roles, with risky and stale flags (see *Role members*). One server only. |
 | `--email` / `--no-email` | Send, or do not send, the summary by e-mail for this run (see *E-mail*). |
 | `-c, --conf FILE` | Settings file (default: `pg_perms_inventory.conf` next to the script). |
 | `--port N` | Port, instead of `default_port`. `--server HOST:PORT` wins over `default_port`; giving a different `--port` as well is an error. |
@@ -155,7 +155,13 @@ Columns: how it got in (`direct`, `via` the roles in between, `(no INHERIT)` / `
 * **Risky**: `SUPERUSER`; membership of a `full_access_roles` role such as `rds_superuser` (directly or through other roles); an attribute from `risky_attributes` (default `CREATEROLE`) that the member has, or can reach with `SET ROLE` (an attribute is not inherited, so a membership without SET does not count).
 * **Stale**: `password expired DATE` and `connection limit 0` on a login; for a NOLOGIN group, `NOLOGIN group, N members, no grants found` when it has members but holds no privilege of its own: it owns nothing and is granted nothing at any level (database, tablespace, parameter, schema, object, column, default privilege, foreign data, policy) in the databases of the run. Normal group roles that hold grants get no flag, and neither do predefined and `full_access_roles` roles. With `--db` only that database is read: use `--all-dbs` before you act on the flag, and `schema_include` / `schema_exclude` also decide what is seen.
 
-In the full HTML report, a role name that has members is marked with an arrow (Grantee column, and the Object column of the role rows). A click opens its members under the row, a second click closes them. There is no new screen, and the CSV and text reports of the full inventory are unchanged. The combined report of several servers has no members. Examples with output: [EXAMPLES.md](EXAMPLES.md) 18 and 19.
+**The other way: the roles it belongs to.** The same option also answers "what is this role in?". For a login it lists every role the login belongs to, directly or through other roles (`carol → app_admin → app_write` is "via app_admin"). For a role that has members and is itself in other roles, both lists are shown. Columns: how it got in (with `(no INHERIT)` / `(no SET)`), inherits without SET ROLE, SET ROLE (works all the way on at least one route), admin option (a hop on the route carries ADMIN OPTION), and **risky, gained through it**: `SUPERUSER (by SET ROLE x)` and the `risky_attributes` such as `CREATEROLE (by SET ROLE x)` (attributes come only with SET ROLE, so a route without SET does not count), and `x (full access)` for a `full_access_roles` role reached with its privileges. Roles that `role_exclude` hides are still listed here (memberships in excluded roles are always listed).
+
+In the CSV every row reads "member is a member of role", and the column `direction` says which list it is in: `members` (role = the role you asked for) or `belongs_to` (member = the role you asked for, role = a role it belongs to). `set_role` is the SET ROLE column. Both columns come last, so the older columns keep their place; `connected_now` and `stale_flags` are blank on `belongs_to` rows.
+
+**In the full HTML report** the arrow &#9656; is only on each role's own server row (`role_attribute`). A click opens one panel under that row with *Roles X belongs to* and *Members of X* (whichever apply); a second click closes it. A role name anywhere else (Grantee column, the role memberships, inside a panel) is a plain link: it takes you to that role's server row, clears a filter that hides it, and opens the panel. There is no new screen, and the CSV and text reports of the full inventory are unchanged. The combined report of several servers has no panels. Examples with output: [EXAMPLES.md](EXAMPLES.md) 18, 19 and 20.
+
+**Large reports.** The HTML page carries the rows as compact data (each distinct value once) and draws 500 rows at a time as you scroll; the filters and the search run on the data, so a 300,000-row report opens in about a second. To keep the browser's memory in check, scrolling stops adding rows by itself after 20,000 drawn rows: narrow the filters, or click *Show 500 more*.
 
 ![HTML report: members of app_read](samples/report-members-of.png)
 ![Full HTML report with the members of app_read open](samples/report-members-expanded.png)
@@ -254,7 +260,7 @@ Every setting is in this one file and **every setting must be present**: the scr
 
 **TXT** (`.txt`): the same content for a terminal or a ticket.
 
-**`--members-of` files** (see *Role members*): CSV columns `server, port, role, member, member_type, can_login, how_it_got_in, membership_chain, inherits_without_set_role, admin_option, connected_now, risky_flags, stale_flags, collected_at`; the HTML and text reports have the same header as above and the members table in place of the privilege table.
+**`--members-of` files** (see *Role members*): CSV columns `server, port, role, member, member_type, can_login, how_it_got_in, membership_chain, inherits_without_set_role, admin_option, connected_now, risky_flags, stale_flags, collected_at, direction, set_role` (`direction`: `members` or `belongs_to`, see *Role members*); the HTML and text reports have the same header as above and the two tables (*Roles X belongs to*, *Members of X*) in place of the privilege table.
 
 ## Troubleshooting
 

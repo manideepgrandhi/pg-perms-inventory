@@ -11,6 +11,7 @@ def mwho: .member + " (" + .member_type + ")";
 def mcell: (if .admin then "yes" else "no" end) + (if .admin_note != "" then " (" + .admin_note + ")" else "" end);
 def mconn: if .connected_now == "" then "-" else .connected_now end;
 def mrisky: if (.risky | length) == 0 then "-" else "[RISK: " + (.risky | join("; ")) + "]" end;
+def bwho: .role + " (" + .role_type + ")";
 def mstale: if (.stale | length) == 0 then "-" else "[STALE: " + (.stale | join("; ")) + "]" end;
 
 .databases as $dbs
@@ -32,17 +33,28 @@ def mstale: if (.stale | length) == 0 then "-" else "[STALE: " + (.stale | join(
   ( if .members_view != null then
       .members_view as $mv
       | ($mv.members) as $m
-      | "Totals:      \($mv.count) members of \($mv.role) (\($mv.logins) logins, \($mv.groups) groups; \($mv.direct) direct, \($mv.nested) only through other roles); \($mv.risky) risky; \($mv.stale) with stale flags; \(.summary.checked) of \(.summary.databases) databases checked",
+      | ($mv.belongs_to // []) as $b
+      | "Totals:      \($mv.count) members of \($mv.role) (\($mv.logins) logins, \($mv.groups) groups; \($mv.direct) direct, \($mv.nested) only through other roles); \($mv.risky) risky; \($mv.stale) with stale flags; belongs to \($mv.belongs_count) role\(if $mv.belongs_count == 1 then "" else "s" end) (\($mv.belongs_direct) direct, \($mv.belongs_nested) only through other roles; \($mv.belongs_risky) risky); \(.summary.checked) of \(.summary.databases) databases checked",
         "",
-        "Members of \($mv.role)",
-        ( if $mv.count == 0 then "  (no members)" else
-            ([($m | maxlen(mwho)), 6] | max) as $wm
-            | ([($m | maxlen(.how)), 13] | max) as $wh
-            | ([($m | maxlen(mcell)), 12] | max) as $wa
-            | ([($m | maxlen(mrisky)), 5] | max) as $wr
-            | "  " + ("MEMBER" | pad($wm)) + "  " + ("HOW IT GOT IN" | pad($wh)) + "  CAN LOG IN  INHERITS WITHOUT SET ROLE  " + ("ADMIN OPTION" | pad($wa)) + "  CONNECTED NOW  " + ("RISKY" | pad($wr)) + "  STALE",
-              ($m[] | "  " + (mwho | pad($wm)) + "  " + (.how | pad($wh)) + "  " + ((if .can_login then "yes" else "no" end) | pad(10)) + "  " + ((if .inherits then "yes" else "no" end) | pad(25)) + "  " + (mcell | pad($wa)) + "  " + (mconn | pad(13)) + "  " + (mrisky | pad($wr)) + "  " + mstale)
-          end )
+        "Role:        \($mv.role) (\($mv.role_type))",
+        ( if ($b | length) == 0 then empty else
+            "",
+            "Roles \($mv.role) belongs to",
+            ([($b | maxlen(bwho)), 4] | max) as $wb
+            | ([($b | maxlen(.how)), 13] | max) as $wh
+            | "  " + ("ROLE" | pad($wb)) + "  " + ("HOW IT GOT IN" | pad($wh)) + "  INHERITS WITHOUT SET ROLE  SET ROLE  ADMIN OPTION  RISKY, GAINED THROUGH IT",
+              ($b[] | "  " + (bwho | pad($wb)) + "  " + (.how | pad($wh)) + "  " + ((if .inherits then "yes" else "no" end) | pad(25)) + "  " + ((if .set then "yes" else "no" end) | pad(8)) + "  " + ((if .admin then "yes" else "no" end) | pad(12)) + "  " + mrisky)
+          end ),
+        ( "",
+            "Members of \($mv.role)",
+            ( if $mv.count == 0 then "  (no members)" else
+                ([($m | maxlen(mwho)), 6] | max) as $wm
+                | ([($m | maxlen(.how)), 13] | max) as $wh
+                | ([($m | maxlen(mcell)), 12] | max) as $wa
+                | ([($m | maxlen(mrisky)), 5] | max) as $wr
+                | "  " + ("MEMBER" | pad($wm)) + "  " + ("HOW IT GOT IN" | pad($wh)) + "  CAN LOG IN  INHERITS WITHOUT SET ROLE  " + ("ADMIN OPTION" | pad($wa)) + "  CONNECTED NOW  " + ("RISKY" | pad($wr)) + "  STALE",
+                  ($m[] | "  " + (mwho | pad($wm)) + "  " + (.how | pad($wh)) + "  " + ((if .can_login then "yes" else "no" end) | pad(10)) + "  " + ((if .inherits then "yes" else "no" end) | pad(25)) + "  " + (mcell | pad($wa)) + "  " + (mconn | pad(13)) + "  " + (mrisky | pad($wr)) + "  " + mstale)
+              end ) )
     else (
   "Totals:      \(.summary.rows) rows; \(.summary.roles) roles (\(.summary.logins) logins, \(.summary.groups) groups); \(.summary.needs_set_role) need SET ROLE; \(.summary.checked) of \(.summary.databases) databases checked",
   ( if .servers then
