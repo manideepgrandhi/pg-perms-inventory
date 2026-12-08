@@ -686,7 +686,7 @@ $ ls -l /home/dba/debug_127-0-0-1-55432_20261203_160452/
 {"orders":{"checked":true,"reason":""}}
 ["^.*$"]
 ["^pg_catalog$","^information_schema$","^pg_toast$"]
-script:  pg_perms_inventory.sh 1.0.1
+script:  pg_perms_inventory.sh 1.1.0
 server:  127.0.0.1 port 55432, login secaudit_ro, password from .pgpass (the value is not recorded)
 ```
 
