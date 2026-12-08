@@ -11,10 +11,13 @@
 #   $collapse $names_max     collapse_same_schema (bool), collapse_names_max (how many names a collapsed row lists)
 #   $role                    "" or a role name: keep only the rows of that role (its own and inherited ones)
 #   $with_public             with $role: keep the PUBLIC rows too (what every role gets)
+#   $risky                   attributes to flag on members besides SUPERUSER and full_access_roles (lower case: createrole ...; risky_attributes)
+#   $members_of              "" or a role name: the --members-of view (no inventory rows, the members of that role instead)
 #   $target                     null, or {db, schema, name}: reverse lookup of one schema (name null) or one object
 # Output: {meta, databases, rows, summary}. One row is one privilege (or one comma-joined set of them) for one role on one
 # object through one access path (direct, via a group chain, PUBLIC).
 include "common";
+include "members";
 
 . as $f
 | (if $target != null then true else $owners_once end) as $oo
@@ -341,11 +344,15 @@ include "common";
    | (if $role != "" then map(select(.grantee == $role or ($with_public and .grantee == "PUBLIC"))) else . end)
    | map(. + {server: $host, port: $port, collected_at: $collected})
    | sort_by([lvl, ($order[.database] // -1), .schema, otr, .object, .column,
-              (if .grantee == "PUBLIC" then 1 else 0 end), .grantee, (if .access_path == "direct" then 0 else 1 end), .access_path, .privilege])) as $rows
+              (if .grantee == "PUBLIC" then 1 else 0 end), .grantee, (if .access_path == "direct" then 0 else 1 end), .access_path, .privilege])
+   | (if $members_of != "" then [] else . end)) as $rows
+| members_all($f; $dbfacts; $inc; $exc; $full; $risky) as $members
 | {meta: {host: $host, port: $port, collected_at: $collected, version: $f.version, version_num: $f.version_num, login: $f.login,
-          read_only: $f.read_only, statement_timeout: $f.statement_timeout, has_read_all_settings: $f.has_read_all_settings},
+          read_only: $f.read_only, statement_timeout: $f.statement_timeout, has_read_all_settings: $f.has_read_all_settings, sessions_visible: ($f.sessions_visible // false)},
    databases: $dblist,
    lookup: $look.lookup,
+   members: $members,
+   members_view: (if $members_of == "" then null else members_summary($members[$members_of] // []; $members_of) end),
    rows: $rows,
    summary: {roles: ($vis | length), logins: ($vis | map(select(.login)) | length), groups: ($vis | map(select(.login | not)) | length),
              rows: ($rows | length), server_rows: ($rows | map(select(.level == "server")) | length),

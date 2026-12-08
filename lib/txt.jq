@@ -6,6 +6,13 @@ def who: .grantee + (if .role_can_login == "" then "" else " (" + (if .role_can_
 
 def dbstatus: if .checked then (if .n_objects == 0 then "checked, 0 objects" else "checked" end) else "NOT CHECKED" end;
 
+# the --members-of view (lib/members.jq makes the members; one row per member, the routes joined)
+def mwho: .member + " (" + .member_type + ")";
+def mcell: (if .admin then "yes" else "no" end) + (if .admin_note != "" then " (" + .admin_note + ")" else "" end);
+def mconn: if .connected_now == "" then "-" else .connected_now end;
+def mrisky: if (.risky | length) == 0 then "-" else "[RISK: " + (.risky | join("; ")) + "]" end;
+def mstale: if (.stale | length) == 0 then "-" else "[STALE: " + (.stale | join("; ")) + "]" end;
+
 .databases as $dbs
 | .rows as $rows
 | .summary as $s
@@ -22,6 +29,21 @@ def dbstatus: if .checked then (if .n_objects == 0 then "checked, 0 objects" els
   "Roles:       include \($info.role_include); exclude \($info.role_exclude)  (memberships in excluded roles are still listed)",
   "Schemas:     include \($info.schema_include); exclude \($info.schema_exclude)",
   (if $filters != "" then "Left out:    \($filters)" else empty end),
+  ( if .members_view != null then
+      .members_view as $mv
+      | ($mv.members) as $m
+      | "Totals:      \($mv.count) members of \($mv.role) (\($mv.logins) logins, \($mv.groups) groups; \($mv.direct) direct, \($mv.nested) only through other roles); \($mv.risky) risky; \($mv.stale) with stale flags; \(.summary.checked) of \(.summary.databases) databases checked",
+        "",
+        "Members of \($mv.role)",
+        ( if $mv.count == 0 then "  (no members)" else
+            ([($m | maxlen(mwho)), 6] | max) as $wm
+            | ([($m | maxlen(.how)), 13] | max) as $wh
+            | ([($m | maxlen(mcell)), 12] | max) as $wa
+            | ([($m | maxlen(mrisky)), 5] | max) as $wr
+            | "  " + ("MEMBER" | pad($wm)) + "  " + ("HOW IT GOT IN" | pad($wh)) + "  CAN LOG IN  INHERITS WITHOUT SET ROLE  " + ("ADMIN OPTION" | pad($wa)) + "  CONNECTED NOW  " + ("RISKY" | pad($wr)) + "  STALE",
+              ($m[] | "  " + (mwho | pad($wm)) + "  " + (.how | pad($wh)) + "  " + ((if .can_login then "yes" else "no" end) | pad(10)) + "  " + ((if .inherits then "yes" else "no" end) | pad(25)) + "  " + (mcell | pad($wa)) + "  " + (mconn | pad(13)) + "  " + (mrisky | pad($wr)) + "  " + mstale)
+          end )
+    else (
   "Totals:      \(.summary.rows) rows; \(.summary.roles) roles (\(.summary.logins) logins, \(.summary.groups) groups); \(.summary.needs_set_role) need SET ROLE; \(.summary.checked) of \(.summary.databases) databases checked",
   ( if .servers then
       (.servers | maxlen(.label)) as $wl
@@ -58,3 +80,4 @@ def dbstatus: if .checked then (if .n_objects == 0 then "checked, 0 objects" els
               + (if .grantable == "yes" then "  [grantable]" else "" end)
               + (if .notes == "" then "" else "  -- " + .notes end)),
            "")) )
+    ) end )

@@ -22,6 +22,8 @@
 # Views of the same inventory:
 #   --role NAME      only the rows of that role: its own and the ones it inherits (all levels)
 #   --object SPEC    reverse lookup: every role that can reach a schema or an object and how (SPEC: DB.SCHEMA.OBJECT, SCHEMA.OBJECT or SCHEMA)
+#   --members-of NAME  who is a member of a role, directly or through other roles, how the membership works (inherit / SET ROLE / admin),
+#                    whether they are connected now, and risky (SUPERUSER, rds_superuser, CREATEROLE) or stale (expired, NOLOGIN with no grants) flags
 #
 # Read-only: every query runs in a BEGIN READ ONLY transaction with the statement_timeout from the settings file,
 # reads system catalogs only, and installs nothing on the server.
@@ -73,6 +75,11 @@ Views (the same inventory, filtered; the file names say which view):
                            superuser, predefined role, with column and row-security notes).
                            SPEC is DB.SCHEMA.OBJECT, SCHEMA.OBJECT or SCHEMA; quote a name that holds a dot: '"my.schema".orders'.
                            With DB in SPEC, --db / --all-dbs are not needed.
+      --members-of NAME    Everyone who is a member of this role, directly or through other roles (one row per member, the routes
+                           joined), with how the membership works, whether the login is connected now, and flags: risky (SUPERUSER,
+                           members of full_access_roles such as rds_superuser, the risky_attributes such as CREATEROLE) and stale
+                           (password expired, connection limit 0, a NOLOGIN group that has members but no grants). One server only.
+                           In the full report, a role name marked with an arrow also opens its members.
 
 Settings (each overrides the value in pg_perms_inventory.conf for this run):
   -c, --conf FILE          Settings file                     [default: pg_perms_inventory.conf next to the script]
@@ -108,11 +115,11 @@ USAGE
 # ---------------------------------------------------------------------------- settings
 # Every key must be in the conf file. ALLOWED lists them in the order they are shown by --check-conf.
 ALLOWED=(default_port login maintenance_db sslmode connect_timeout statement_timeout auth aws_profile aws_region
-    skip_databases role_include role_exclude full_access_roles owners_once
+    skip_databases role_include role_exclude full_access_roles owners_once risky_attributes
     schema_include schema_exclude collapse_same_schema collapse_names_max mask_patterns
     output_dir output_prefix output_formats servers_file email alert_emails alert_from mail_command)
 # These may be empty; every other key needs a value.
-MAY_BE_EMPTY=(aws_profile aws_region role_exclude full_access_roles schema_exclude servers_file alert_emails alert_from mail_command)
+MAY_BE_EMPTY=(aws_profile aws_region role_exclude full_access_roles risky_attributes schema_exclude servers_file alert_emails alert_from mail_command)
 declare -A CONF=()
 declare -A CLI_SET=()
 
@@ -195,6 +202,10 @@ validate_conf() {
         n=$((n + 1))
     done < <(list_words "${CONF[output_formats]}")
     (( n > 0 )) || die 2 "setting output_formats must name at least one of csv, html, txt"
+    local a
+    while IFS= read -r a; do
+        in_list "${a,,}" createrole createdb replication bypassrls || die 2 "setting risky_attributes: '$a' is not an attribute (allowed: CREATEROLE, CREATEDB, REPLICATION, BYPASSRLS)"
+    done < <(list_words "${CONF[risky_attributes]}")
     [[ -n "$(list_words "${CONF[role_include]}")" ]] || die 2 "setting role_include must hold at least one pattern (use * for every role)"
     [[ -n "$(list_words "${CONF[mask_patterns]}")" ]] || die 2 "setting mask_patterns must hold at least one pattern"
     [[ -n "$(list_words "${CONF[schema_include]}")" ]] || die 2 "setting schema_include = '${CONF[schema_include]}' holds no pattern, so no schema would be listed (use * for every schema)"
@@ -210,7 +221,7 @@ SERVERS_FILE_MODE=0; MULTI=0
 DEBUG=0
 PW_CLI=0; PW_VALUE=""; PW_HAS_VALUE=0; PW_SOURCE=""
 VIEW_LABEL=""; VIEW_TAG=""
-ROLE=""; WITH_PUBLIC=0; OBJECT_SPEC=""; OBJ_DB=""; OBJ_SCHEMA=""; OBJ_NAME=""
+ROLE=""; MEMBERS_OF=""; WITH_PUBLIC=0; OBJECT_SPEC=""; OBJ_DB=""; OBJ_SCHEMA=""; OBJ_NAME=""
 parse_args() {
     while (( $# )); do
         case $1 in
@@ -227,6 +238,7 @@ parse_args() {
             -o|--output-dir)   [[ $# -ge 2 ]] || die 1 "$1 needs a value"; CLI_SET[output_dir]=$2; shift 2 ;;
             --formats)         [[ $# -ge 2 ]] || die 1 "$1 needs a value"; CLI_SET[output_formats]=$2; shift 2 ;;
             --role)            [[ $# -ge 2 ]] || die 1 "$1 needs a value"; ROLE=$2; [[ -n "$ROLE" ]] || die 1 "--role must not be empty"; shift 2 ;;
+            --members-of)      [[ $# -ge 2 ]] || die 1 "$1 needs a value"; MEMBERS_OF=$2; [[ -n "$MEMBERS_OF" ]] || die 1 "--members-of must not be empty"; shift 2 ;;
             --with-public)     WITH_PUBLIC=1; shift ;;
             --object)          [[ $# -ge 2 ]] || die 1 "$1 needs a value"; OBJECT_SPEC=$2; shift 2 ;;
             --servers-file)    [[ $# -ge 2 ]] || die 1 "$1 needs a value"; CLI_SET[servers_file]=$2; shift 2 ;;
@@ -244,6 +256,7 @@ parse_args() {
     (( ALL_DBS )) && [[ -n "$DB" ]] && die 1 "use --db NAME or --all-dbs, not both"
     [[ -z "$SERVER" || -z "${CLI_SET[servers_file]:-}" ]] || die 1 "use --server or --servers-file, not both"
     (( WITH_PUBLIC )) && [[ -z "$ROLE" ]] && die 1 "--with-public only makes sense with --role NAME"
+    [[ -z "$MEMBERS_OF" || -z "$ROLE$OBJECT_SPEC" ]] || die 1 "--members-of is a view of its own: use it without --role or --object"
     return 0
 }
 
@@ -410,6 +423,10 @@ make_view() {
         VIEW_LABEL="reverse lookup of ${OBJ_DB:+$OBJ_DB.}$OBJ_SCHEMA${OBJ_NAME:+.$OBJ_NAME}: every role that can reach it and how"
         VIEW_TAG="object-${OBJ_DB:+$OBJ_DB-}$OBJ_SCHEMA${OBJ_NAME:+-$OBJ_NAME}"
     fi
+    if [[ -n "$MEMBERS_OF" ]]; then
+        VIEW_LABEL="members of role $MEMBERS_OF: everyone who belongs to it, directly or through other roles"
+        VIEW_TAG="members-of-$MEMBERS_OF"
+    fi
     if [[ -n "$ROLE" ]]; then
         VIEW_LABEL=${VIEW_LABEL:+$VIEW_LABEL; }"role $ROLE only (its own and inherited rows$([[ $WITH_PUBLIC -eq 1 ]] && echo ', and PUBLIC'))"
         VIEW_TAG=${VIEW_TAG:+$VIEW_TAG-}"role-$ROLE"
@@ -489,7 +506,8 @@ build_bundle() {
        --argjson full "$(list_json "${CONF[full_access_roles]}")" --argjson masks "$(list_json "${CONF[mask_patterns]}")" \
        --argjson scope "$BUNDLE_SCOPE" --argjson status "$BUNDLE_STATUS" --argjson owners_once "$BUNDLE_OO" \
        --argjson collapse "$BUNDLE_COLLAPSE" --argjson names_max "${CONF[collapse_names_max]}" --slurpfile dbf "$TMP/dbfacts.json" -L "$LIBDIR" \
-       --arg role "$ROLE" --argjson with_public "$([[ $WITH_PUBLIC -eq 1 ]] && echo true || echo false)" \
+       --arg role "$ROLE" --arg members_of "$MEMBERS_OF" --argjson risky "$(list_words "${CONF[risky_attributes]}" | tr '[:upper:]' '[:lower:]' | jq -R . | jq -sc .)" \
+       --argjson with_public "$([[ $WITH_PUBLIC -eq 1 ]] && echo true || echo false)" \
        --argjson target "$([[ -z "$OBJECT_SPEC" ]] && echo null || jq -nc --arg d "$OBJ_DB" --arg s "$OBJ_SCHEMA" --arg n "$OBJ_NAME" '{db: (if $d == "" then null else $d end), schema: $s, name: (if $n == "" then null else $n end)}')" \
        --arg host "$HOST" --argjson port "$PORT" --arg collected "$BUNDLE_COLLECTED" \
        -f "$LIBDIR/inventory.jq" "$TMP/facts.json" >"$out" 2>"$TMP/jq.err" \
@@ -607,6 +625,10 @@ run_server() {
             || die 1 "role $ROLE is hidden by role_include / role_exclude in the settings file, so it is never listed"
     fi
 
+    if [[ -n "$MEMBERS_OF" ]]; then
+        jq -e --arg r "$MEMBERS_OF" 'any(.roles[]; .name == $r)' "$TMP/facts.json" >/dev/null || die 1 "role $MEMBERS_OF does not exist on $HOST:$PORT"
+    fi
+
     # ---- which databases
     local scope_json scope_label
     if [[ -n "$DB" ]]; then
@@ -695,7 +717,16 @@ run_server() {
         --arg re "${CONF[role_exclude]:-(none)}" --arg si "${CONF[schema_include]}" --arg se "${CONF[schema_exclude]:-(none)}" \
         '{view_label: $view, version_short: $v, generated_utc: $utc, scope_label: $scope, role_include: $ri, role_exclude: $re, schema_include: $si, schema_exclude: $se}')
     log_info "roles: $(jq -r '.summary | "\(.roles) (\(.logins) logins, \(.groups) group roles)"' "$TMP/bundle.json"); PUBLIC grants always included"
-    log_info "rows: $(jq -r '.summary | "server \(.server_rows), database \(.database_rows), schema \(.schema_rows), object \(.object_rows), default \(.default_rows), fdw \(.fdw_rows)"' "$TMP/bundle.json"); total $(jq -r '.summary.rows' "$TMP/bundle.json") (need SET ROLE: $(jq -r '.summary.needs_set_role' "$TMP/bundle.json")); grouped by role, object and access path"
+    if [[ -n "$MEMBERS_OF" ]]; then
+        log_info "members of $MEMBERS_OF: $(jq -r '.members_view | "\(.count) (\(.logins) logins, \(.groups) group roles; \(.direct) direct, \(.nested) only through other roles); \(.risky) risky, \(.stale) with stale flags"' "$TMP/bundle.json")"
+        [[ "$(jq -r '.summary.checked' "$TMP/bundle.json")" != 0 ]] \
+            || log_warn "no database could be checked, so the 'NOLOGIN group, no grants found' flag cannot be trusted in this run"
+        (( ALL_DBS )) || log_info "'NOLOGIN group, no grants found' looks only at the database of this run (--db); use --all-dbs to look at every database"
+        [[ "$(jq -r '.meta.sessions_visible' "$TMP/bundle.json")" == true ]] \
+            || log_info "connected now: unknown, because ${CONF[login]} cannot see other sessions (it needs pg_read_all_stats or superuser)"
+    else
+        log_info "rows: $(jq -r '.summary | "server \(.server_rows), database \(.database_rows), schema \(.schema_rows), object \(.object_rows), default \(.default_rows), fdw \(.fdw_rows)"' "$TMP/bundle.json"); total $(jq -r '.summary.rows' "$TMP/bundle.json") (need SET ROLE: $(jq -r '.summary.needs_set_role' "$TMP/bundle.json")); grouped by role, object and access path"
+    fi
     if [[ "$(jq -r '.total' <<<"$hidden_json")" != 0 ]]; then
         log_info "left out by role_include / role_exclude: $(jq -r '"\(.total) rows (server \(.server), database \(.database), schema \(.schema), object \(.object), default \(.default), fdw \(.fdw))"' <<<"$hidden_json"); set role_exclude empty to see them"
     fi
@@ -709,7 +740,7 @@ run_server() {
     local -a written=()
     while IFS= read -r fmt; do
         case $fmt in
-            csv)  { printf '\357\273\277'; jq -r -f "$LIBDIR/csv.jq" "$TMP/bundle.json"; } >"$base.csv" 2>"$TMP/out.err" || die 4 "cannot write $base.csv: $(head -n1 "$TMP/out.err")" ;;
+            csv)  { printf '\357\273\277'; jq -r -f "$LIBDIR/$([[ -n "$MEMBERS_OF" ]] && echo members_csv.jq || echo csv.jq)" "$TMP/bundle.json"; } >"$base.csv" 2>"$TMP/out.err" || die 4 "cannot write $base.csv: $(head -n1 "$TMP/out.err")" ;;
             html) jq -r --argjson info "$info" --rawfile css "$LIBDIR/report.css" --rawfile js "$LIBDIR/report.js" -f "$LIBDIR/html.jq" "$TMP/bundle.json" >"$base.html" 2>"$TMP/out.err" || die 4 "cannot write $base.html: $(head -n1 "$TMP/out.err")" ;;
             txt)  jq -r --argjson info "$info" -f "$LIBDIR/txt.jq" "$TMP/bundle.json" >"$base.txt" 2>"$TMP/out.err" || die 4 "cannot write $base.txt: $(head -n1 "$TMP/out.err")" ;;
         esac
@@ -793,7 +824,7 @@ send_mail() {
 
 main() {
     parse_args "$@"
-    [[ -r "$LIBDIR/facts.sql" && -r "$LIBDIR/dbfacts.sql" && -r "$LIBDIR/inventory.jq" ]] \
+    [[ -r "$LIBDIR/facts.sql" && -r "$LIBDIR/dbfacts.sql" && -r "$LIBDIR/inventory.jq" && -r "$LIBDIR/members.jq" ]] \
         || die 1 "cannot find the lib folder ($LIBDIR): keep pg_perms_inventory.sh and the lib folder together, from the same download"
     CONF_FILE=${CONF_FILE:-$SCRIPT_DIR/pg_perms_inventory.conf}
     (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) )) || die 1 "bash 4.4 or newer is required"
@@ -813,6 +844,7 @@ main() {
         exit 0
     fi
     [[ -n "$SERVER" || $multi -eq 1 ]] || die 1 "--server or --servers-file is required (see --help)"
+    (( multi )) && [[ -n "$MEMBERS_OF" ]] && die 1 "--members-of works on one server at a time: use --server HOST[:PORT] (the combined report of a servers file has no members view)"
     if [[ -n "$OBJ_DB" ]]; then
         [[ -z "$DB" || "$DB" == "$OBJ_DB" ]] || die 1 "--db $DB and --object $OBJECT_SPEC name different databases"
         (( ALL_DBS )) || DB=$OBJ_DB
@@ -892,14 +924,14 @@ main() {
         (( unreachable == 0 )) || log_warn "$unreachable of ${#SERVER_LIST[@]} servers could not be read: $(jq -r '[.servers[] | select(.status != "ok") | "\(.label) (\(.reason))"] | join("; ")' "$TMP/combined.json")"
         all_paths=("${written[@]}")
     else
-        summary_json=$(jq -c '.summary' "$TMP/state_1/bundle.json")
+        summary_json=$(jq -c '.summary + {members: (.members_view.count // 0), members_risky: (.members_view.risky // 0), members_stale: (.members_view.stale // 0)}' "$TMP/state_1/bundle.json")
         (( $(jq -r '.not_checked' <<<"$summary_json") == 0 )) || worst=5
     fi
 
     # ---- e-mail
     if [[ "${CONF[email]}" == yes ]]; then
         local subject bodyfile="$TMP/mail.body"
-        subject="[pg-perms-inventory] $(if (( multi )); then echo "${#SERVER_LIST[@]} servers"; else echo "$SERVER"; fi): $(jq -r '.rows' <<<"$summary_json") rows"
+        subject="[pg-perms-inventory] $(if (( multi )); then echo "${#SERVER_LIST[@]} servers"; else echo "$SERVER"; fi): $(if [[ -n "$MEMBERS_OF" ]]; then jq -r --arg r "$MEMBERS_OF" '"\(.members) members of \($r)"' <<<"$summary_json"; else jq -r '"\(.rows) rows"' <<<"$summary_json"; fi)"
         subject=${subject//[$'\r\n']/ }
         (( worst == 5 )) && subject="$subject, some databases not checked"
         (( unreachable > 0 )) && subject="$subject, $unreachable server(s) not read"
@@ -911,8 +943,12 @@ main() {
             else
                 echo "Server:      $SERVER"
             fi
-            jq -r '"Rows:        \(.rows) (server \(.server_rows), database \(.database_rows), schema \(.schema_rows), object \(.object_rows), default \(.default_rows), fdw \(.fdw_rows))\nNeed SET ROLE: \(.needs_set_role)\nDatabases:   \(.checked) of \(.databases) checked"' <<<"$summary_json"
-            [[ -z "$ROLE$OBJECT_SPEC" ]] || echo "View:        ${OBJECT_SPEC:+object $OBJECT_SPEC }${ROLE:+role $ROLE}"
+            if [[ -n "$MEMBERS_OF" ]]; then
+                jq -r '"Members:     \(.members) (\(.members_risky) risky, \(.members_stale) with stale flags)\nDatabases:   \(.checked) of \(.databases) checked"' <<<"$summary_json"
+            else
+                jq -r '"Rows:        \(.rows) (server \(.server_rows), database \(.database_rows), schema \(.schema_rows), object \(.object_rows), default \(.default_rows), fdw \(.fdw_rows))\nNeed SET ROLE: \(.needs_set_role)\nDatabases:   \(.checked) of \(.databases) checked"' <<<"$summary_json"
+            fi
+            [[ -z "$ROLE$OBJECT_SPEC$MEMBERS_OF" ]] || echo "View:        ${OBJECT_SPEC:+object $OBJECT_SPEC }${ROLE:+role $ROLE}${MEMBERS_OF:+members of $MEMBERS_OF}"
             echo
             echo "Reports:"; printf '  %s\n' "${all_paths[@]}"
             echo; echo "Sent by pg_perms_inventory.sh $SCRIPT_VERSION (read-only inventory; no password or secret value is in the reports)."

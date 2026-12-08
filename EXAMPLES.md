@@ -1,6 +1,6 @@
 # Examples
 
-Real output from the test fixture: two throw-away servers on 127.0.0.1 (ports 55432 and 55433), PostgreSQL 17, with simulated `rdsadmin` / `rds_superuser`, schemas, tables, policies, default privileges, a postgres_fdw server, a NOINHERIT chain and predefined data roles. Host, role and object names are fake. File paths are shown as if the script lives in `/home/dba/pg-perms-inventory`. The files these examples came from are in [samples/](samples/): the `*_20261203_125758*` full inventory, the `--role` and `--object` views, and the combined several-server report.
+Real output from the test fixture: two throw-away servers on 127.0.0.1 (ports 55432 and 55433), PostgreSQL 17, with simulated `rdsadmin` / `rds_superuser`, schemas, tables, policies, default privileges, a postgres_fdw server, a NOINHERIT chain and predefined data roles. Host, role and object names are fake. File paths are shown as if the script lives in `/home/dba/pg-perms-inventory`. The files these examples came from are in [samples/](samples/): the `*_20261203_125758*` full inventory, the `--role` and `--object` views, the combined several-server report, and (examples 18 and 19) the `--members-of` view.
 
 In the text report each line is `level  object type  object  grantee  privilege  access path`, then the notes after `--`. The excerpts below keep only the lines that show the point; no line is edited.
 
@@ -696,3 +696,135 @@ Password sources, highest first: `--password`, `PGPASSWORD`, `.pgpass`, IAM. Wit
 $ ./pg_perms_inventory.sh --server HOST --db orders --password
 Password for secaudit_ro:
 ```
+
+## 18. Who is a member of a role: `--members-of`
+
+Examples 18 and 19 use a second small data set on PostgreSQL 17: a role `app_read` with members that reach it directly, through `dev_team`, `qa_team` and `dba_team`, an `rds_superuser` member, a superuser, a `CREATEROLE` login, a login whose password has expired, a login with `CONNECTION LIMIT 0`, and `alice`, who has a session open while the report runs. `dev_team` holds a grant (`USAGE` on a schema); `dba_team` and `qa_team` hold none. The files are in [samples/](samples/): `*_members-of-app_read_20261208_130237*`.
+
+```
+$ ./pg_perms_inventory.sh --server 127.0.0.1:55432 --db orders --members-of app_read -o samples
+2026-12-08 13:02:37 [INFO] server 127.0.0.1:55432 (port from --server HOST:PORT)
+2026-12-08 13:02:37 [INFO] auth: PGPASSWORD (user secaudit_ro)
+2026-12-08 13:02:37 [INFO] connected: PostgreSQL 17.12 (read-only transaction, statement_timeout=30s)
+2026-12-08 13:02:37 [INFO] mode: --db orders
+2026-12-08 13:02:37 [INFO] database orders: 3 schemas, 2 tables (with views and sequences), 0 functions, 0 types, 0 default-privilege entries, 0 foreign-data objects
+2026-12-08 13:02:37 [INFO] databases: 1 checked (orders); not checked: none
+2026-12-08 13:02:37 [INFO] role filters: include *; exclude rds*,pg_*; full access roles: rds_superuser; owners_once=yes
+2026-12-08 13:02:37 [INFO] schema filters: include *; exclude pg_catalog,information_schema,pg_toast; collapse_same_schema=yes
+2026-12-08 13:02:38 [INFO] roles: 17 (13 logins, 4 group roles); PUBLIC grants always included
+2026-12-08 13:02:38 [INFO] members of app_read: 13 (10 logins, 3 group roles; 8 direct, 5 only through other roles); 5 risky, 4 with stale flags
+2026-12-08 13:02:38 [INFO] 'NOLOGIN group, no grants found' looks only at the database of this run (--db); use --all-dbs to look at every database
+Output (3 files):
+  /home/dba/pg-perms-inventory/samples/pg_perms_127-0-0-1-55432_members-of-app_read_20261208_130237.csv
+  /home/dba/pg-perms-inventory/samples/pg_perms_127-0-0-1-55432_members-of-app_read_20261208_130237.html
+  /home/dba/pg-perms-inventory/samples/pg_perms_127-0-0-1-55432_members-of-app_read_20261208_130237.txt
+$ echo $?
+0
+```
+
+The text report has the usual header, a totals line and one row per member. A member who is reached by two routes is one row with the routes joined (`hank` is a member of `app_read` directly and through `dev_team`):
+
+```
+PostgreSQL permissions inventory
+Server:      127.0.0.1:55432
+PostgreSQL:  PostgreSQL 17.12
+Generated:   2026-12-08 13:02:37 IST (2026-12-08 07:32:37 UTC)
+Scope:       database orders
+View:        members of role app_read: everyone who belongs to it, directly or through other roles
+Session:     read-only transaction, statement_timeout=30s
+Roles:       include *; exclude rds*,pg_*  (memberships in excluded roles are still listed)
+Schemas:     include *; exclude pg_catalog,information_schema,pg_toast
+Totals:      13 members of app_read (10 logins, 3 groups; 8 direct, 5 only through other roles); 5 risky; 4 with stale flags; 1 of 1 databases checked
+
+Members of app_read
+  MEMBER             HOW IT GOT IN           CAN LOG IN  INHERITS WITHOUT SET ROLE  ADMIN OPTION                        CONNECTED NOW  RISKY                                                 STALE
+  app_owner (login)  direct                  yes         yes                        no                                  no             [RISK: rds_superuser member]                          -
+  bob (login)        direct                  yes         yes                        no                                  no             -                                                     [STALE: password expired 2026-10-31]
+  carol (login)      direct                  yes         yes                        no                                  no             -                                                     [STALE: connection limit 0]
+  dba_team (group)   direct                  no          yes                        no                                  -              [RISK: rds_superuser member]                          [STALE: NOLOGIN group, 2 members, no grants found]
+  dev_team (group)   direct                  no          yes                        no                                  -              -                                                     -
+  frank (login)      direct (no INHERIT)     yes         no                         yes                                 no             [RISK: CREATEROLE]                                    -
+  grace (login)      direct (no INHERIT)     yes         no                         no                                  no             -                                                     -
+  hank (login)       direct; via dev_team    yes         yes                        no                                  no             -                                                     -
+  alice (login)      via dev_team            yes         yes                        no                                  yes            -                                                     -
+  erin (login)       via dba_team            yes         yes                        no                                  no             [RISK: rds_superuser member via dba_team]             -
+  qa_team (group)    via dev_team            no          yes                        no                                  -              -                                                     [STALE: NOLOGIN group, 1 member, no grants found]
+  root_ops (login)   via dba_team            yes         yes                        yes (superuser can grant any role)  no             [RISK: SUPERUSER; rds_superuser member via dba_team]  -
+  dave (login)       via qa_team → dev_team  yes         yes                        no                                  no             -                                                     -
+```
+
+How to read it:
+
+* **HOW IT GOT IN**: `direct`, or `via` the roles in between (`dave` belongs to `qa_team`, which belongs to `dev_team`, which belongs to `app_read`). `(no INHERIT)` / `(no SET)` say what that membership does not allow. **INHERITS WITHOUT SET ROLE** is `yes` when the member uses the role's privileges at once, on every route.
+* **ADMIN OPTION**: the member can grant the role to others. A superuser can always do that, and the note says so.
+* **CONNECTED NOW**: a session of that login in `pg_stat_activity` when the report ran; the report's own session does not count. PostgreSQL keeps no last-login time, so this is a snapshot, not "never used". A login that is not allowed to see other sessions (it needs `pg_read_all_stats`, or superuser) gets `unknown`, and the log says so. Groups show `-`.
+* **RISKY** is `SUPERUSER`, membership of a `full_access_roles` role (`rds_superuser`) directly or through other roles, or an attribute from `risky_attributes` (default `CREATEROLE`) that the member has or can reach with `SET ROLE`. A membership that does not allow `SET ROLE` does not pass a role attribute on, so it is not flagged.
+* **STALE** is `password expired DATE`, `connection limit 0`, or `NOLOGIN group, N members, no grants found`: a group that cannot log in, has members and holds no privilege of its own (it owns nothing and is granted nothing) in the databases of this run. `dev_team` also has members and cannot log in, but it holds a grant, so it is not flagged. With `--db` only that database is read: use `--all-dbs` before you act on this flag.
+
+The CSV has one row per member and the membership chain of every route, in the same Excel-safe form as the other CSV files (`="..."` around a value Excel would change; a UTF-8 byte-order mark first; no banner above the header):
+
+```
+"server","port","role","member","member_type","can_login","how_it_got_in","membership_chain","inherits_without_set_role","admin_option","connected_now","risky_flags","stale_flags","collected_at"
+"=""127.0.0.1""","=""55432""","app_read","app_owner","login","yes","direct","app_owner → app_read","yes","no","no","rds_superuser member","","=""2026-12-08 13:02:37 IST"""
+"=""127.0.0.1""","=""55432""","app_read","dba_team","group","no","direct","dba_team → app_read","yes","no","","rds_superuser member","NOLOGIN group, 2 members, no grants found","=""2026-12-08 13:02:37 IST"""
+"=""127.0.0.1""","=""55432""","app_read","hank","login","yes","direct; via dev_team","hank → app_read; hank → dev_team → app_read","yes","no","no","","","=""2026-12-08 13:02:37 IST"""
+```
+
+Columns: `server, port, role, member, member_type, can_login, how_it_got_in, membership_chain, inherits_without_set_role, admin_option, connected_now, risky_flags, stale_flags, collected_at`.
+
+The role may be one that `role_exclude` hides. This is the quick answer to "who has `rds_superuser`?"; members that `role_exclude` hides (`rdsadmin`) stay out of the list:
+
+```
+$ ./pg_perms_inventory.sh --server 127.0.0.1:55432 --db orders --members-of rds_superuser -o samples
+...
+Totals:      4 members of rds_superuser (3 logins, 1 groups; 2 direct, 2 only through other roles); 4 risky; 1 with stale flags; 1 of 1 databases checked
+
+Members of rds_superuser
+  MEMBER             HOW IT GOT IN  CAN LOG IN  INHERITS WITHOUT SET ROLE  ADMIN OPTION                        CONNECTED NOW  RISKY                                                 STALE
+  app_owner (login)  direct         yes         yes                        no                                  no             [RISK: rds_superuser member]                          -
+  dba_team (group)   direct         no          yes                        no                                  -              [RISK: rds_superuser member]                          [STALE: NOLOGIN group, 2 members, no grants found]
+  erin (login)       via dba_team   yes         yes                        no                                  no             [RISK: rds_superuser member via dba_team]             -
+  root_ops (login)   via dba_team   yes         yes                        yes (superuser can grant any role)  no             [RISK: SUPERUSER; rds_superuser member via dba_team]  -
+```
+
+A login without `pg_read_all_stats` still works; the column says `unknown` instead of a wrong `no`:
+
+```
+$ PGPASSWORD=... ./pg_perms_inventory.sh --server 127.0.0.1:55432 --db orders -u secaudit_basic --members-of dev_team -o samples
+2026-12-08 13:02:39 [INFO] members of dev_team: 4 (3 logins, 1 group roles; 3 direct, 1 only through other roles); 0 risky, 1 with stale flags
+2026-12-08 13:02:39 [INFO] connected now: unknown, because secaudit_basic cannot see other sessions (it needs pg_read_all_stats or superuser)
+...
+Totals:      4 members of dev_team (3 logins, 1 groups; 3 direct, 1 only through other roles); 0 risky; 1 with stale flags; 1 of 1 databases checked
+
+Members of dev_team
+  MEMBER           HOW IT GOT IN  CAN LOG IN  INHERITS WITHOUT SET ROLE  ADMIN OPTION  CONNECTED NOW  RISKY  STALE
+  alice (login)    direct         yes         yes                        no            unknown        -      -
+  hank (login)     direct         yes         yes                        no            unknown        -      -
+  qa_team (group)  direct         no          yes                        no            -              -      [STALE: NOLOGIN group, 1 member, no grants found]
+  dave (login)     via qa_team    yes         yes                        no            unknown        -      -
+```
+
+Errors: exit **1**, nothing written.
+
+```
+$ ./pg_perms_inventory.sh --server 127.0.0.1:55432 --db orders --members-of nobody
+pg_perms_inventory.sh: role nobody does not exist on 127.0.0.1:55432
+$ ./pg_perms_inventory.sh --server 127.0.0.1:55432 --db orders --members-of app_read --role alice
+pg_perms_inventory.sh: --members-of is a view of its own: use it without --role or --object
+```
+
+`--members-of` works on one server at a time: with `--servers-file` it stops with exit 1 and says so (the combined report has no members view).
+
+![HTML members page of app_read](samples/report-members-of.png)
+
+## 19. Members inside the full report: click a role name
+
+In the full report (HTML) every role name that has members is marked with an arrow and opens its members right under its row, in the same table, with the same columns as above. Click it again, open another role, or change a filter and it closes. This works in the Grantee column and in the Object column of the `role_attribute` / `role_membership` rows. Nothing else on the page changes: there is no new screen and no extra box, and the CSV and text reports are the same as before.
+
+```
+$ ./pg_perms_inventory.sh --server 127.0.0.1:55432 --db orders -o samples
+```
+
+![Full HTML report with the members of app_read open under its row](samples/report-members-expanded.png)
+
+The role names are buttons, so they also work with the keyboard (Tab, Enter), and the page still opens with no connection and no external file. The combined report of a several-server run has no members (it would need a different list for every server).

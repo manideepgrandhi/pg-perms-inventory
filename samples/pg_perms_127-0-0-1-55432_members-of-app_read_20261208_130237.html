@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="auto">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PostgreSQL permissions inventory - 127.0.0.1:55432 - 2026-12-08 13:02:37 IST</title>
+<style>
+:root, :root[data-theme="light"] {
+  --bg: #f5f6f8; --fg: #1f2933; --muted: #52606d; --header: #232f3e;
+  --header-fg: #fff; --header-sub: #c9d1d9; --card: #fff; --border: #e6e9ee;
+  --th: #f0f3f7; --shadow: 0 1px 3px rgba(0,0,0,.12); --link: #1f5fa8;
+  --ok: #2e7d32; --warn: #e08a00; --low: #5c6bc0; --hover: #eef2f7;
+    --pill-yes-bg: #e7f5ea; --pill-yes: #137333; --pill-no-bg: #eef0f3; --pill-no: #52606d;
+  --pill-set-bg: #fff1d6; --pill-set: #8a5a00; --sel: #e8f0fe;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #1b1f24; --fg: #e6e9ee; --muted: #9aa5b1; --header: #12151a;
+    --header-fg: #f4f6f8; --header-sub: #9aa5b1; --card: #242a31; --border: #3a424c;
+    --th: #2c333c; --shadow: 0 1px 3px rgba(0,0,0,.45); --link: #7eb0e4; --hover: #2c333c;
+    --pill-yes-bg: #1c3a22; --pill-yes: #7bc47f; --pill-no-bg: #2c333c; --pill-no: #9aa5b1;
+    --pill-set-bg: #3a2f14; --pill-set: #ffd789; --sel: #2a3a4c;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #1b1f24; --fg: #e6e9ee; --muted: #9aa5b1; --header: #12151a;
+  --header-fg: #f4f6f8; --header-sub: #9aa5b1; --card: #242a31; --border: #3a424c;
+  --th: #2c333c; --shadow: 0 1px 3px rgba(0,0,0,.45); --link: #7eb0e4; --hover: #2c333c;
+  --pill-yes-bg: #1c3a22; --pill-yes: #7bc47f; --pill-no-bg: #2c333c; --pill-no: #9aa5b1;
+  --pill-set-bg: #3a2f14; --pill-set: #ffd789; --sel: #2a3a4c;
+}
+* { box-sizing: border-box; }
+body { font-family: -apple-system, Segoe UI, Roboto, Arial, sans-serif; margin: 0; background: var(--bg); color: var(--fg); font-size: 13px; }
+header { background: var(--header); color: var(--header-fg); padding: 16px 26px; display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; align-items: flex-start; }
+header h1 { margin: 0; font-size: 21px; font-weight: 650; }
+header p { margin: 4px 0 0; color: var(--header-sub); font-size: 13px; max-width: 100ch; }
+.theme { display: flex; gap: 0; border: 1px solid #4b5563; border-radius: 6px; overflow: hidden; flex-shrink: 0; }
+.theme button { background: transparent; color: var(--header-sub); border: 0; padding: 5px 10px; font-size: 12px; font-weight: 650; cursor: pointer; }
+.theme button[aria-pressed="true"] { background: #3b4a5c; color: #fff; }
+main { padding: 16px 26px 40px; }
+.cards { display: flex; flex-wrap: wrap; gap: 10px; margin: 0 0 12px; }
+.card { background: var(--card); border-radius: 8px; padding: 10px 14px; min-width: 140px; box-shadow: var(--shadow); border-left: 5px solid #c3cad3; }
+.card .v { font-size: 24px; font-weight: 700; line-height: 1.15; }
+.card .l { font-size: 12.5px; font-weight: 600; margin-top: 2px; }
+.card .s { font-size: 11.5px; color: var(--muted); margin-top: 2px; max-width: 280px; }
+.card.c-tot { border-left-color: #232f3e; }
+.card.c-info { border-left-color: var(--low); }
+.card.c-info .v { color: var(--low); }
+.card.c-warn { border-left-color: var(--warn); }
+.card.c-warn .v { color: #b26a00; }
+h2 { font-size: 16px; margin: 18px 0 6px; }
+h2 .count { display: inline-block; font-size: 11px; font-weight: 600; background: var(--th); border: 1px solid var(--border); border-radius: 10px; padding: 1px 8px; margin-left: 8px; color: var(--muted); vertical-align: middle; }
+.desc, .hint { color: var(--muted); margin: 0 0 8px; }
+.hint { font-size: 12.5px; margin: 0 0 10px; }
+.toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 6px 0 14px; position: sticky; top: 0; background: var(--bg); padding: 8px 0; z-index: 2; }
+.toolbar label { color: var(--muted); font-size: 12.5px; }
+.toolbar select, .toolbar input[type="search"] { font-size: 13px; padding: 4px 8px; background: var(--card); color: var(--fg); border: 1px solid var(--border); border-radius: 4px; }
+.toolbar input[type="search"] { min-width: 220px; }
+#shown { color: var(--muted); font-size: 12.5px; margin-left: auto; }
+.twrap { overflow-x: auto; }
+table { border-collapse: collapse; background: var(--card); font-size: 12.5px; box-shadow: var(--shadow); margin-bottom: 8px; width: max-content; min-width: 100%; }
+th, td { padding: 6px 8px; text-align: left; vertical-align: top; border-top: 1px solid var(--border); white-space: nowrap; }
+th { background: var(--th); font-weight: 650; border-top: none; position: sticky; top: 0; z-index: 1; }
+td.notes, td.wrap { white-space: normal; max-width: 320px; overflow-wrap: anywhere; }
+tr.hide { display: none; }
+.pill { display: inline-block; min-width: 28px; padding: 1px 7px; border-radius: 10px; font-weight: 700; font-size: 11px; text-align: center; }
+.pill.yes { background: var(--pill-yes-bg); color: var(--pill-yes); }
+.pill.no { background: var(--pill-no-bg); color: var(--pill-no); }
+.pill.set { background: var(--pill-set-bg); color: var(--pill-set); }
+table.dblist { width: 100%; min-width: 0; }
+table.dblist td .s { margin-top: 3px; }
+tr.dbpick { cursor: pointer; }
+tr.dbpick:hover, tr.dbpick:focus-visible { background: var(--hover); }
+tr.dbpick.selected { background: var(--sel); }
+@media (max-width: 700px) { header, main { padding-left: 12px; padding-right: 12px; } }
+#inventory { scroll-margin-top: calc(var(--toolbar-h, 0px) + 8px); }
+
+/* role members: a role name that has members opens them under its row; the --members-of page uses the same table */
+button.rolelink { font: inherit; color: var(--link); background: none; border: 0; padding: 0; cursor: pointer; text-decoration: underline dotted; text-underline-offset: 2px; text-align: left; }
+button.rolelink::before { content: "\25B8"; display: inline-block; width: 0.9em; font-size: 10px; text-decoration: none; }
+button.rolelink[aria-expanded="true"]::before { content: "\25BE"; }
+button.rolelink[aria-expanded="true"] { font-weight: 700; }
+tr.mrow > td { background: var(--hover); padding: 8px 12px 10px 26px; white-space: normal; }
+.mtitle { font-weight: 650; margin: 0 0 6px; }
+.q { font-weight: 400; color: var(--muted); }
+.muted { color: var(--muted); }
+table.members { width: max-content; min-width: 0; margin: 0; box-shadow: none; }
+table.members th, table.members td { background: var(--card); }
+td.flags { white-space: normal; max-width: 420px; }
+td.flags .pill { margin: 1px 2px 1px 0; }
+.pill.risk { background: #fde8e8; color: #b42318; }
+.pill.stale { background: var(--pill-set-bg); color: var(--pill-set); }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .pill.risk { background: #4a1f1f; color: #ff9b9b; } }
+:root[data-theme="dark"] .pill.risk { background: #4a1f1f; color: #ff9b9b; }
+
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>PostgreSQL permissions inventory</h1>
+    <p>Generated 2026-12-08 13:02:37 IST &middot; 2026-12-08 07:32:37 UTC &middot; 127.0.0.1:55432 &middot; PostgreSQL 17.12 &middot; database orders &middot; <strong>View: members of role app_read: everyone who belongs to it, directly or through other roles</strong> &middot; read-only transaction, statement_timeout=30s &middot; role include: * &middot; role exclude: rds*,pg_* (memberships in excluded roles are still listed) &middot; schema include: * &middot; schema exclude: pg_catalog,information_schema,pg_toast</p>
+  </div>
+  <div class="theme" role="group" aria-label="Theme">
+    <button type="button" data-theme-btn="auto" aria-pressed="true">Auto</button>
+    <button type="button" data-theme-btn="light" aria-pressed="false">Light</button>
+    <button type="button" data-theme-btn="dark" aria-pressed="false">Dark</button>
+  </div>
+</header>
+<main>
+  <h2 id="databases">Databases <span class="count">1</span></h2>
+  <p class="desc">The databases this run read. A NOLOGIN group counts as having grants when it owns something or holds a privilege in one of the databases that were checked.</p>
+  <div class="twrap">
+    <table class="dblist">
+      <thead><tr><th>Database</th><th>Owner</th><th>Who can CONNECT</th><th>Roles with access</th><th>Status</th></tr></thead>
+      <tbody><tr><td>orders</td><td>app_owner</td><td class="wrap">PUBLIC (all roles)</td><td>13</td><td><span class="pill yes">Checked</span></td></tr></tbody>
+    </table>
+  </div>
+
+
+  <h2 id="members">Members of app_read <span class="count">13 members (10 logins, 3 groups; 8 direct, 5 only through other roles) &middot; 5 risky &middot; 4 with stale flags</span></h2>
+  <p class="desc">Every member of app_read, including members of its member roles. <strong>How it got in</strong>: direct, or the roles in between (alice &rarr; dev_team &rarr; app_read is &quot;via dev_team&quot;); <em>no INHERIT</em> / <em>no SET</em> say what that membership does not allow. <strong>Connected now</strong>: a session in pg_stat_activity when the report ran (PostgreSQL keeps no last-login time; <em>unknown</em> = this login cannot see other sessions). Flags: <span class="pill risk">risky</span> SUPERUSER, members of full_access_roles, the risky_attributes such as CREATEROLE, held by the member or through a role it can use; <span class="pill stale">stale</span> password expired, connection limit 0, a NOLOGIN group that has members but no grants in the databases of this run.</p>
+  <div class="twrap">
+    <table class="members"><thead><tr><th>Member</th><th>How it got in</th><th>Can log in</th><th>Inherits without SET ROLE</th><th>Admin option</th><th>Connected now</th><th>Flags</th></tr></thead><tbody><tr><td>app_owner <span class="q">(login)</span></td><td class="wrap">direct</td><td><span class="pill yes">yes</span></td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td><span class="pill no">no</span></td><td class="flags"><span class="pill risk" title="Risky: rds_superuser member">rds_superuser member</span></td></tr><tr><td>bob <span class="q">(login)</span></td><td class="wrap">direct</td><td><span class="pill yes">yes</span></td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td><span class="pill no">no</span></td><td class="flags"><span class="pill stale" title="Stale: password expired 2026-10-31">password expired 2026-10-31</span></td></tr><tr><td>carol <span class="q">(login)</span></td><td class="wrap">direct</td><td><span class="pill yes">yes</span></td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td><span class="pill no">no</span></td><td class="flags"><span class="pill stale" title="Stale: connection limit 0">connection limit 0</span></td></tr><tr><td>dba_team <span class="q">(group)</span></td><td class="wrap">direct</td><td><span class="pill no">no</span></td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td><span class="muted">-</span></td><td class="flags"><span class="pill risk" title="Risky: rds_superuser member">rds_superuser member</span> <span class="pill stale" title="Stale: NOLOGIN group, 2 members, no grants found">NOLOGIN group, 2 members, no grants found</span></td></tr><tr><td>dev_team <span class="q">(group)</span></td><td class="wrap">direct</td><td><span class="pill no">no</span></td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td><span class="muted">-</span></td><td class="flags"><span class="muted">-</span></td></tr><tr><td>frank <span class="q">(login)</span></td><td class="wrap">direct (no INHERIT)</td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td class="flags"><span class="pill risk" title="Risky: CREATEROLE">CREATEROLE</span></td></tr><tr><td>grace <span class="q">(login)</span></td><td class="wrap">direct (no INHERIT)</td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td><span class="pill no">no</span></td><td><span class="pill no">no</span></td><td class="flags"><span class="muted">-</span></td></tr><tr><td>hank <span class="q">(login)</span></td><td class="wrap">direct; via dev_team</td><td><span class="pill yes">yes</span></td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td><span class="pill no">no</span></td><td class="flags"><span class="muted">-</span></td></tr><tr><td>alice <span class="q">(login)</span></td><td class="wrap">via dev_team</td><td><span class="pill yes">yes</span></td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td><span class="pill yes">yes</span></td><td class="flags"><span class="muted">-</span></td></tr><tr><td>erin <span class="q">(login)</span></td><td class="wrap">via dba_team</td><td><span class="pill yes">yes</span></td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td><span class="pill no">no</span></td><td class="flags"><span class="pill risk" title="Risky: rds_superuser member via dba_team">rds_superuser member via dba_team</span></td></tr><tr><td>qa_team <span class="q">(group)</span></td><td class="wrap">via dev_team</td><td><span class="pill no">no</span></td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td><span class="muted">-</span></td><td class="flags"><span class="pill stale" title="Stale: NOLOGIN group, 1 member, no grants found">NOLOGIN group, 1 member, no grants found</span></td></tr><tr><td>root_ops <span class="q">(login)</span></td><td class="wrap">via dba_team</td><td><span class="pill yes">yes</span></td><td><span class="pill yes">yes</span></td><td><span class="pill yes">yes</span> <span class="q">(superuser can grant any role)</span></td><td><span class="pill no">no</span></td><td class="flags"><span class="pill risk" title="Risky: SUPERUSER">SUPERUSER</span> <span class="pill risk" title="Risky: rds_superuser member via dba_team">rds_superuser member via dba_team</span></td></tr><tr><td>dave <span class="q">(login)</span></td><td class="wrap">via qa_team → dev_team</td><td><span class="pill yes">yes</span></td><td><span class="pill yes">yes</span></td><td><span class="pill no">no</span></td><td><span class="pill no">no</span></td><td class="flags"><span class="muted">-</span></td></tr></tbody></table>
+  </div>
+</main>
+<script>
+(function () {
+  var root = document.documentElement;
+  var role = document.getElementById('f-role');
+  var level = document.getElementById('f-level');
+  var db = document.getElementById('f-db');
+  var text = document.getElementById('f-text');
+  var shown = document.getElementById('shown');
+  var inv = document.getElementById('inv-count');
+  var rows = Array.prototype.slice.call(document.querySelectorAll('tbody tr[data-level]'));
+  var picks = Array.prototype.slice.call(document.querySelectorAll('tr.dbpick'));
+
+  // the --members-of page has no filter bar and no privilege table: only the members code below runs there
+  var filtering = !!(role && level && db && text && shown && inv);
+
+  function apply() {
+    closeMembers();
+    var r = role.value, lv = level.value, d = db.value, q = (text.value || '').trim().toLowerCase();
+    var n = 0;
+    rows.forEach(function (tr) {
+      var ok = true;
+      if (r && tr.getAttribute('data-role') !== r) ok = false;
+      if (ok && lv && tr.getAttribute('data-level') !== lv) ok = false;
+      if (ok && d && tr.getAttribute('data-db') !== d) ok = false;
+      if (ok && q && (tr.getAttribute('data-text') || '').indexOf(q) === -1) ok = false;
+      tr.classList.toggle('hide', !ok);
+      if (ok) n++;
+    });
+    shown.textContent = n + ' of ' + rows.length + ' rows';
+    inv.textContent = n + ' of ' + rows.length + ' rows';
+    picks.forEach(function (p) {
+      p.classList.toggle('selected', d && p.getAttribute('data-pick') === d);
+    });
+  }
+
+  function setDb(value) {
+    db.value = value;
+    apply();
+    var invEl = document.getElementById('inventory');
+    if (value && invEl) invEl.scrollIntoView({block: 'start', behavior: 'smooth'});
+  }
+
+  if (filtering) {
+  role.addEventListener('change', apply);
+  level.addEventListener('change', apply);
+  db.addEventListener('change', apply);
+  text.addEventListener('input', apply);
+  picks.forEach(function (p) {
+    p.addEventListener('click', function () {
+      var v = p.getAttribute('data-pick');
+      setDb(db.value === v ? '' : v);
+    });
+    p.addEventListener('keydown', function (e) {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); p.click(); }
+    });
+  });
+  apply();
+  }
+
+  // role members: a role name marked with an arrow opens its members right under its row (click again to close)
+  var stores = new Map();
+  document.querySelectorAll('template[data-members-for]').forEach(function (t) { stores.set(t.getAttribute('data-members-for'), t); });
+  function closeMembers() {
+    document.querySelectorAll('tr.mrow').forEach(function (r) { r.remove(); });
+    document.querySelectorAll('button.rolelink[aria-expanded="true"]').forEach(function (b) { b.setAttribute('aria-expanded', 'false'); });
+  }
+  document.querySelectorAll('button.rolelink').forEach(function (b) {
+    b.addEventListener('click', function () {
+      var tr = b.closest('tr');
+      var wasOpen = b.getAttribute('aria-expanded') === 'true';
+      closeMembers();
+      var t = stores.get(b.getAttribute('data-members'));
+      if (wasOpen || !t) return;
+      var row = document.createElement('tr');
+      row.className = 'mrow';
+      var td = document.createElement('td');
+      td.colSpan = tr.children.length;
+      td.appendChild(t.content.cloneNode(true));
+      row.appendChild(td);
+      tr.parentNode.insertBefore(row, tr.nextElementSibling);
+      b.setAttribute('aria-expanded', 'true');
+    });
+  });
+
+  // jumping to the table must not hide its title behind the sticky filter bar
+  var bar = document.querySelector('.toolbar');
+  function placeBar() { if (bar) root.style.setProperty('--toolbar-h', bar.offsetHeight + 'px'); }
+  placeBar();
+  window.addEventListener("resize", placeBar);
+
+  function setTheme(t) {
+    root.setAttribute('data-theme', t);
+    document.querySelectorAll('[data-theme-btn]').forEach(function (b) {
+      b.setAttribute('aria-pressed', b.getAttribute('data-theme-btn') === t ? 'true' : 'false');
+    });
+  }
+  document.querySelectorAll('[data-theme-btn]').forEach(function (b) {
+    b.addEventListener('click', function () { setTheme(b.getAttribute('data-theme-btn')); });
+  });
+})();
+
+</script>
+</body>
+</html>
