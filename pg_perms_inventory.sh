@@ -40,7 +40,7 @@
 set -uo pipefail
 set -f   # no file name expansion anywhere: patterns such as pg_* and rds* always stay literal
 
-SCRIPT_VERSION="1.0.1"
+SCRIPT_VERSION="1.1.0"
 # the folder of the real script file, also when it is started through a symbolic link (lib/ and the settings file sit next to it)
 SCRIPT_PATH=$(readlink -f -- "${BASH_SOURCE[0]}" 2>/dev/null) || SCRIPT_PATH=${BASH_SOURCE[0]}
 SCRIPT_DIR=$(cd -- "$(dirname -- "$SCRIPT_PATH")" && pwd -P)

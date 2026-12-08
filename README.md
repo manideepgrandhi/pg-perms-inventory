@@ -2,7 +2,7 @@
 
 `pg_perms_inventory.sh` is a **read-only** permissions inventory for PostgreSQL and Aurora / RDS PostgreSQL. It lists what each role can do, whether or not the role can log in, and writes an Excel-safe CSV, a self-contained HTML report and a text report. It prints the full path of every file it wrote.
 
-**Version 1.0.1.** `--debug`, `--password`, loud checks, and a jq 1.6 fix. Six levels (server, database, schema, object, default privileges, foreign data); effective access with group chains (`app_user → app_rw → app_owner`) resolved for every level, including NOINHERIT and the predefined data roles; `--role` and `--object` views; several servers in one run with a combined report; e-mail; CI.
+**Version 1.1.0.** Role members in both directions (`--members-of`), a fast HTML report, and Git Bash on Windows support. Six levels (server, database, schema, object, default privileges, foreign data); effective access with group chains (`app_user → app_rw → app_owner`) resolved for every level, including NOINHERIT and the predefined data roles; `--role` and `--object` views; several servers in one run with a combined report; e-mail; CI.
 
 ![HTML report, light theme: database list, summary cards, filters and the privilege table](samples/report-light.png)
 

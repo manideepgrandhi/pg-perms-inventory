@@ -2,7 +2,9 @@
 
 Plain-English features for each published release. The What's new page is built from this file.
 
-## Unreleased
+## 1.1.0
+
+Released 8 Dec 2026 (IST).
 
 - `--members-of ROLE`: who is a member of a role, directly or through other roles, in one row per member with the routes joined, and the chain of each route in the CSV (text, CSV and HTML, Excel-safe, full paths printed). Shows how each membership works (direct or via which roles, `no INHERIT`, `no SET`, admin option), whether the login is connected now (`unknown` when the audit login cannot see other sessions), and flags: risky (`SUPERUSER`, members of `full_access_roles` such as `rds_superuser`, and the attributes of the new setting `risky_attributes`, default `CREATEROLE`) and stale (expired password, connection limit 0, a NOLOGIN group that still has members but holds no grants). Works for PostgreSQL 14 to 17, one server at a time.
 - `--members-of` works both ways: for a login it lists every role the login belongs to (directly or through other roles, with the route, inherit / SET ROLE, admin option and the risky flags gained through it, such as `SUPERUSER (by SET ROLE x)` or `rds_superuser (full access)`); for a role that has members and is in other roles it shows both lists. Text, CSV and HTML. CSV: two new columns at the end, `direction` (`members` or `belongs_to`) and `set_role`; the older columns keep their place.
