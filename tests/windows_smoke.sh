@@ -58,7 +58,10 @@ sql() { psql -X -q -h 127.0.0.1 -p "$PORT" -U postgres -d postgres -v ON_ERROR_S
 sql -v tag=a -v audit_pw="$AUDPW" -v tsdir="$(np "$T/ts")" -f "$ROOT/tests/fixture.sql" >"$T/fixture.log" 2>&1 || { cat "$T/fixture.log"; exit 1; }
 sql -f "$ROOT/tests/fixture_members.sql" >"$T/fixture_members.log" 2>&1 || { cat "$T/fixture_members.log"; exit 1; }
 # a role with a name that is not ASCII, with a grant in orders: it must come back as UTF-8, not as ?? or a garbled name
-sql -c 'CREATE ROLE "smoke_ü" NOLOGIN' >/dev/null && sql -d orders -c 'GRANT SELECT ON TABLE public.orders TO "smoke_ü"' >/dev/null || { echo "cannot create the UTF-8 test role" >&2; exit 1; }
+# (a file, not -c: a Windows command line carries the system code page, a file carries the UTF-8 bytes as they are)
+printf 'CREATE ROLE "smoke_ü" NOLOGIN;\nGRANT "smoke_ü" TO mt_deep;\n' >"$T/utf8_role.sql"
+printf 'GRANT SELECT ON TABLE public.orders TO "smoke_ü";\n' >"$T/utf8_grant.sql"
+PGCLIENTENCODING=UTF8 sql -f "$(np "$T/utf8_role.sql")" >/dev/null && PGCLIENTENCODING=UTF8 sql -d orders -f "$(np "$T/utf8_grant.sql")" >/dev/null || { echo "cannot create the UTF-8 test role" >&2; exit 1; }
 unset PGPASSWORD
 
 SRV=127.0.0.1:$PORT
@@ -105,6 +108,8 @@ PGPASSWORD=$AUDPW run mem --server "$SRV" --db orders --members-of mt_target -o 
 MCSV=$(newest mem csv)
 grep -q 'mt_deep' "$MCSV" && grep -q 'mt_expired' "$MCSV" && ok || bad "members, direct and through other roles, are in the CSV"
 has_cr "$MCSV" && bad "no CR in the members CSV" || ok
+PGPASSWORD=$AUDPW run memu --server "$SRV" --db orders --members-of "smoke_ü" -o "$OUT/memu"
+[[ $(rc memu) == 0 ]] && ok || bad "--members-of with a role name that is not ASCII exits 0" "rc=$(rc memu) $(tail -n 2 "$OUT/memu.err")"
 
 echo "== folders and settings typed the Windows way"
 if command -v cygpath >/dev/null 2>&1; then
