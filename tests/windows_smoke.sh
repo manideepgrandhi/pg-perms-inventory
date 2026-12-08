@@ -88,7 +88,7 @@ run pwopt --server "$SRV" --db orders --password "$AUDPW" -o "$OUT/pwopt"
 [[ $(rc pwopt) == 0 ]] && ok || bad "--password VALUE works" "rc=$(rc pwopt) $(tail -n 2 "$OUT/pwopt.err")"
 mkdir -p "$T/home"; printf '127.0.0.1:%s:*:secaudit_ro:%s\n' "$PORT" "$AUDPW" >"$T/home/.pgpass"; chmod 600 "$T/home/.pgpass"
 if command -v cygpath >/dev/null 2>&1; then   # on Linux libpq finds ~/.pgpass by itself and ignores a changed $HOME; on Windows the script points psql.exe at it
-    HOME=$T/home run pgpass_home --server "$SRV" --db orders -o "$OUT/pgpass_home"
+    ( unset PGPASSFILE; HOME=$T/home; run pgpass_home --server "$SRV" --db orders -o "$OUT/pgpass_home" )
     [[ $(rc pgpass_home) == 0 ]] && ok || bad "a password from ~/.pgpass works (psql.exe is pointed at it)" "rc=$(rc pgpass_home) $(tail -n 2 "$OUT/pgpass_home.err")"
 fi
 PGPASSFILE=$T/home/.pgpass run pgpass_env --server "$SRV" --db orders -o "$OUT/pgpass_env"
@@ -113,11 +113,11 @@ PGPASSWORD=$AUDPW run memu --server "$SRV" --db orders --members-of "smoke_ü" -
 
 echo "== folders and settings typed the Windows way"
 if command -v cygpath >/dev/null 2>&1; then
-    WIN_OUT=$(cygpath -m -- "$T/win_out")
+    WIN_OUT=$(cygpath -m -- "$OUT/win_out")
     PGPASSWORD=$AUDPW run winout --server "$SRV" --db orders -o "$WIN_OUT"
     [[ $(rc winout) == 0 && -n "$(newest win_out csv)" ]] && ok || bad "-o C:/folder works" "rc=$(rc winout) $(tail -n 2 "$OUT/winout.err")"
     grep -q '^Windows folder: [A-Za-z]:' "$OUT/winout.out" && ok || bad "the Windows form of the output folder is printed" "$(grep -m1 Windows "$OUT/winout.out")"
-    WIN_OUT2=$(cygpath -w -- "$T/win_out2")
+    WIN_OUT2=$(cygpath -w -- "$OUT/win_out2")
     PGPASSWORD=$AUDPW run winout2 --server "$SRV" --db orders -o "$WIN_OUT2"
     [[ $(rc winout2) == 0 && -n "$(newest win_out2 csv)" ]] && ok || bad "-o C:\\folder works" "rc=$(rc winout2) $(tail -n 2 "$OUT/winout2.err")"
     WIN_CONF=$(cygpath -w -- "$T/smoke.conf")

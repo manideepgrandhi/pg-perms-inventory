@@ -188,7 +188,7 @@ What the script does for you, and what to know:
 - **What is not changed on Windows:** file modes (`chmod 600`) have no effect on NTFS, so the debug folder is private only through your user profile's permissions.
 - If it still fails, run it with `--debug` and look at `scope.json` and `versions.txt` in the debug folder (`cat -A scope.json` shows a stray carriage return as `^M`).
 
-Tested in CI on `windows-latest` (Git Bash, PostgreSQL 17, jq 1.8) and on Linux (PostgreSQL 14 to 17; jq 1.6, 1.7, 1.8): `tests/windows_smoke.sh` runs the script under Git Bash against a real server; the Linux suite also puts a CR+LF layer in front of `jq` and `psql` to prove the CR handling.
+Tested in CI on `windows-latest` (Git Bash, PostgreSQL 17, jq 1.8 and 1.6) and on Linux (PostgreSQL 14 to 17; jq 1.6, 1.7, 1.8): `tests/windows_smoke.sh` runs the script under Git Bash against a real server; the Linux suite also puts a CR+LF layer in front of `jq` and `psql` to prove the CR handling.
 
 ## Audit login
 
