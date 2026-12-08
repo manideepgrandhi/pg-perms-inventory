@@ -347,12 +347,16 @@ include "members";
               (if .grantee == "PUBLIC" then 1 else 0 end), .grantee, (if .access_path == "direct" then 0 else 1 end), .access_path, .privilege])
    | (if $members_of != "" then [] else . end)) as $rows
 | members_all($f; $dbfacts; $inc; $exc; $full; $risky) as $members
+| belongs_all($f; $full; $risky) as $belongs
 | {meta: {host: $host, port: $port, collected_at: $collected, version: $f.version, version_num: $f.version_num, login: $f.login,
           read_only: $f.read_only, statement_timeout: $f.statement_timeout, has_read_all_settings: $f.has_read_all_settings, sessions_visible: ($f.sessions_visible // false)},
    databases: $dblist,
    lookup: $look.lookup,
    members: $members,
-   members_view: (if $members_of == "" then null else members_summary($members[$members_of] // []; $members_of) end),
+   belongs_to: $belongs,
+   members_view: (if $members_of == "" then null
+                  else members_summary($members[$members_of] // []; $members_of) + belongs_summary($belongs[$members_of] // [])
+                       + {role_type: (if any($f.roles[]; .name == $members_of and .login) then "login" else "group" end)} end),
    rows: $rows,
    summary: {roles: ($vis | length), logins: ($vis | map(select(.login)) | length), groups: ($vis | map(select(.login | not)) | length),
              rows: ($rows | length), server_rows: ($rows | map(select(.level == "server")) | length),

@@ -699,6 +699,8 @@ Password for secaudit_ro:
 
 ## 18. Who is a member of a role: `--members-of`
 
+`--members-of` also lists the roles the chosen role belongs to, with a `Role:` line and a *Roles X belongs to* table before the members, and two more CSV columns at the end (`direction`, `set_role`): see example 20 for output from this version. The output below shows the members part.
+
 Examples 18 and 19 use a second small data set on PostgreSQL 17: a role `app_read` with members that reach it directly, through `dev_team`, `qa_team` and `dba_team`, an `rds_superuser` member, a superuser, a `CREATEROLE` login, a login whose password has expired, a login with `CONNECTION LIMIT 0`, and `alice`, who has a session open while the report runs. `dev_team` holds a grant (`USAGE` on a schema); `dba_team` and `qa_team` hold none. The files are in [samples/](samples/): `*_members-of-app_read_20261208_130237*`.
 
 ```
@@ -817,9 +819,9 @@ pg_perms_inventory.sh: --members-of is a view of its own: use it without --role 
 
 ![HTML members page of app_read](samples/report-members-of.png)
 
-## 19. Members inside the full report: click a role name
+## 19. Members inside the full report: the arrow on a role's server row
 
-In the full report (HTML) every role name that has members is marked with an arrow and opens its members right under its row, in the same table, with the same columns as above. Click it again, open another role, or change a filter and it closes. This works in the Grantee column and in the Object column of the `role_attribute` / `role_membership` rows. Nothing else on the page changes: there is no new screen and no extra box, and the CSV and text reports are the same as before.
+In the full report (HTML) the arrow &#9656; is on each role's own server row (`role_attribute`) and nowhere else. A click opens one panel right under that row with **Roles X belongs to** and **Members of X** (whichever apply), with the same columns as in example 18 and 20. Click it again, open another role, or change a filter and it closes. A role name anywhere else (the Grantee column, the role memberships, the names inside a panel) is a plain link: it takes you to that role's server row, clears a filter that hides it, and opens the panel. Nothing else on the page changes: there is no new screen and no extra box, and the CSV and text reports are the same as before.
 
 ```
 $ ./pg_perms_inventory.sh --server 127.0.0.1:55432 --db orders -o samples
@@ -827,4 +829,94 @@ $ ./pg_perms_inventory.sh --server 127.0.0.1:55432 --db orders -o samples
 
 ![Full HTML report with the members of app_read open under its row](samples/report-members-expanded.png)
 
-The role names are buttons, so they also work with the keyboard (Tab, Enter), and the page still opens with no connection and no external file. The combined report of a several-server run has no members (it would need a different list for every server).
+The arrow and the links are buttons, so they also work with the keyboard (Tab, Enter), and the page still opens with no connection and no external file. The combined report of a several-server run has no panels (it would need a different list for every server).
+
+The page carries the rows as data and draws 500 rows at a time as you scroll, so large reports open fast. Measured through the script on a test server (one database, 20 schemas of 2,000 tables, 557 roles):
+
+| Rows | HTML run (whole script) | HTML file | Opens in Chrome | Before: run, file, opens |
+|---|---|---|---|---|
+| 31,287 | 15 s | 2.5 MB | 0.3 s | 84 s, 17.9 MB, 19 s |
+| 61,457 | 31 s | 4.5 MB | 0.4 s | 408 s, 34.6 MB, 66 s |
+| 302,819 | 149 s (16 s of it for the HTML) | 20.3 MB | 0.8 s | more than 17 minutes (stopped), the browser ran out of memory |
+
+After 20,000 drawn rows, scrolling stops adding rows by itself: the line under the table says how many are drawn, with a *Show 500 more* button; the filters always search all the rows.
+
+## 20. The other way: the roles a login belongs to (`--members-of` a login or a role in the middle)
+
+Example 20 uses another test server (PostgreSQL 16, port 55540): `carol` is in `app_admin`, which is in `app_write`, which is in `app_read`; `dba_manideep` is in `app_rw` (with ADMIN OPTION) and in `rds_superuser`.
+
+A login: the roles it belongs to, directly or through other roles. `Members of carol` is empty (a login usually has no members).
+
+```
+$ ./pg_perms_inventory.sh --server 127.0.0.1:55540 --db orders --members-of carol -o out
+2026-12-08 18:00:04 [INFO] server 127.0.0.1:55540 (port from --server HOST:PORT)
+2026-12-08 18:00:04 [INFO] auth: .pgpass (user secaudit_ro)
+2026-12-08 18:00:04 [INFO] connected: PostgreSQL 16.16 (read-only transaction, statement_timeout=30s)
+2026-12-08 18:00:04 [INFO] mode: --db orders
+2026-12-08 18:00:04 [INFO] database orders: 8 schemas, 20 tables (with views and sequences), 3 functions, 2 types, 4 default-privilege entries, 5 foreign-data objects
+2026-12-08 18:00:04 [INFO] databases: 1 checked (orders); not checked: none
+2026-12-08 18:00:04 [INFO] role filters: include *; exclude rds*,pg_*; full access roles: rds_superuser; owners_once=yes
+2026-12-08 18:00:04 [INFO] schema filters: include *; exclude pg_catalog,information_schema,pg_toast; collapse_same_schema=yes
+2026-12-08 18:00:05 [INFO] roles: 557 (486 logins, 71 group roles); PUBLIC grants always included
+2026-12-08 18:00:05 [INFO] members of carol: 0 (0 logins, 0 group roles; 0 direct, 0 only through other roles); 0 risky, 0 with stale flags; belongs to 3 roles (1 direct, 2 only through other roles); 0 risky
+2026-12-08 18:00:05 [INFO] 'NOLOGIN group, no grants found' looks only at the database of this run (--db); use --all-dbs to look at every database
+2026-12-08 18:00:05 [INFO] connected now: unknown, because secaudit_ro cannot see other sessions (it needs pg_read_all_stats or superuser)
+Output (3 files):
+  /home/dba/pg-perms-inventory/out/pg_perms_127-0-0-1-55540_members-of-carol_20261208_180004.csv
+  /home/dba/pg-perms-inventory/out/pg_perms_127-0-0-1-55540_members-of-carol_20261208_180004.html
+  /home/dba/pg-perms-inventory/out/pg_perms_127-0-0-1-55540_members-of-carol_20261208_180004.txt
+$ sed -n '/^Totals/,$p' out/pg_perms_127-0-0-1-55540_members-of-carol_*.txt
+Totals:      0 members of carol (0 logins, 0 groups; 0 direct, 0 only through other roles); 0 risky; 0 with stale flags; belongs to 3 roles (1 direct, 2 only through other roles; 0 risky); 1 of 1 databases checked
+
+Role:        carol (login)
+
+Roles carol belongs to
+  ROLE               HOW IT GOT IN              INHERITS WITHOUT SET ROLE  SET ROLE  ADMIN OPTION  RISKY, GAINED THROUGH IT
+  app_admin (group)  direct                     yes                        yes       no            -
+  app_write (group)  via app_admin              yes                        yes       no            -
+  app_read (group)   via app_admin → app_write  yes                        yes       no            -
+
+Members of carol
+  (no members)
+```
+
+The CSV: every row reads "member is a member of role"; `direction` says which list the row is in, `set_role` is the SET ROLE column (both at the end).
+
+```
+"server","port","role","member","member_type","can_login","how_it_got_in","membership_chain","inherits_without_set_role","admin_option","connected_now","risky_flags","stale_flags","collected_at","direction","set_role"
+"=""127.0.0.1""","=""55540""","app_admin","carol","login","yes","direct","carol → app_admin","yes","no","","","","=""2026-12-08 18:00:04 IST""","belongs_to","yes"
+"=""127.0.0.1""","=""55540""","app_write","carol","login","yes","via app_admin","carol → app_admin → app_write","yes","no","","","","=""2026-12-08 18:00:04 IST""","belongs_to","yes"
+"=""127.0.0.1""","=""55540""","app_read","carol","login","yes","via app_admin → app_write","carol → app_admin → app_write → app_read","yes","no","","","","=""2026-12-08 18:00:04 IST""","belongs_to","yes"
+```
+
+A role in the middle shows both lists:
+
+```
+$ ./pg_perms_inventory.sh --server 127.0.0.1:55540 --db orders --members-of app_write -o out
+$ sed -n '/^Role:/,$p' out/pg_perms_127-0-0-1-55540_members-of-app_write_*.txt
+Role:        app_write (group)
+
+Roles app_write belongs to
+  ROLE              HOW IT GOT IN  INHERITS WITHOUT SET ROLE  SET ROLE  ADMIN OPTION  RISKY, GAINED THROUGH IT
+  app_read (group)  direct         yes                        yes       no            -
+
+Members of app_write
+  MEMBER             HOW IT GOT IN  CAN LOG IN  INHERITS WITHOUT SET ROLE  ADMIN OPTION  CONNECTED NOW  RISKY  STALE
+  app_admin (group)  direct         no          yes                        no            -              -      [STALE: NOLOGIN group, 1 member, no grants found]
+  bob (login)        direct         yes         yes                        no            unknown        -      -
+  hr_team (group)    direct         no          yes                        no            -              -      [STALE: NOLOGIN group, 1 member, no grants found]
+  carol (login)      via app_admin  yes         yes                        no            unknown        -      -
+  grace (login)      via hr_team    yes         yes                        no            unknown        -      -
+```
+
+Risky, gained through a role: `dba_manideep` gets full access through `rds_superuser` (a `full_access_roles` role). `SUPERUSER (by SET ROLE x)` and `CREATEROLE (by SET ROLE x)` appear the same way when a route allows SET ROLE all the way to a superuser or a CREATEROLE role (attributes are never inherited).
+
+```
+$ ./pg_perms_inventory.sh --server 127.0.0.1:55540 --db orders --members-of dba_manideep -o out
+$ sed -n '/^Roles dba_manideep/,/^$/p' out/pg_perms_127-0-0-1-55540_members-of-dba_manideep_*.txt
+Roles dba_manideep belongs to
+  ROLE                   HOW IT GOT IN  INHERITS WITHOUT SET ROLE  SET ROLE  ADMIN OPTION  RISKY, GAINED THROUGH IT
+  app_rw (group)         direct         yes                        yes       yes           -
+  rds_superuser (group)  direct         yes                        yes       no            [RISK: rds_superuser (full access)]
+  app_owner (group)      via app_rw     yes                        yes       yes           -
+```

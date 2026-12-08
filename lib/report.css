@@ -85,3 +85,6 @@ td.flags .pill { margin: 1px 2px 1px 0; }
 .pill.stale { background: var(--pill-set-bg); color: var(--pill-set); }
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) .pill.risk { background: #4a1f1f; color: #ff9b9b; } }
 :root[data-theme="dark"] .pill.risk { background: #4a1f1f; color: #ff9b9b; }
+button.rolejump { font: inherit; color: var(--link); background: none; border: 0; padding: 0; cursor: pointer; text-decoration: underline dotted; text-underline-offset: 2px; text-align: left; }
+tr.flash > td { background: var(--sel); }
+.more { padding: 8px 2px; color: var(--muted); font-size: 12px; }

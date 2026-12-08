@@ -260,7 +260,7 @@ jqok "owners_once: members of the owner role get ALL once per schema" "$CSV_A" '
 jqok "owners_once: the owner's own grants are not repeated on each object" "$CSV_A" 'all(.[]; (.level=="object" and .grantee=="app_owner" and .object_type != "owned_objects" and .object_type != "language") | not)'
 jqok "hostile object names are carried as text" "$CSV_A" 'any(.[]; .object_type=="table" and .object=="<i>t</i>" and .grantee=="app_ro")'
 grep -q '"=""=odd"""' "$CSV_A" && ok || bad "a schema name starting with = is protected in the CSV"
-grep -q '&lt;i&gt;t&lt;/i&gt;' "$HTML_A" && ! grep -q '<i>t</i>' "$HTML_A" && ok || bad "a table name containing HTML is escaped in the HTML"
+grep -q '\\u003ci>t\\u003c/i>' "$HTML_A" && ! grep -q '<i>t</i>' "$HTML_A" && ok || bad "a table name containing HTML is written as \\u003c in the HTML row data (never as markup)"
 jqok "billing: its own schema and collapsed tables" "$CSV_A" 'any(.[]; .database=="billing" and .object_type=="table" and .object=="all tables (2)" and .grantee=="billing_rw") and any(.[]; .database=="billing" and .object_type=="table" and .object=="invoice" and .grantee=="billing_ro")'
 # shellcheck disable=SC2016  # $nc is a jq variable
 jqok "databases not checked have no schema or object rows" "$CSV_A" 'all(.[]; (.database | IN("parked","reporting")) as $nc | ($nc and (.level | IN("schema","object","default","fdw"))) | not)'
@@ -788,6 +788,24 @@ jq --argjson inc '["*"]' --argjson exc '[]' --argjson full '[]' --argjson masks 
     --argjson with_public false --argjson target null --argjson risky '[]' --arg members_of "" --arg host h --argjson port 1 --arg collected c -f "$ROOT/lib/inventory.jq" "$T/facts_a.json" >"$T/nostatus.json" 2>"$T/nostatus.err"
 jq -e '.summary.checked == 0 and .summary.not_checked == 1 and (.databases[0].reason | test("no check result"))' "$T/nostatus.json" >/dev/null 2>&1 && ok || bad "a database without a check result is NOT checked" "$(head -c 300 "$T/nostatus.err")"
 
+# the roles a role belongs to (lib/members.jq belongs_all) on hand-made data: a membership cycle (PostgreSQL refuses one, a damaged catalog
+# or a future version might not), PG16 per-grant INHERIT / SET on different hops, admin option on a later hop, two routes to one role
+cat >"$T/rv_facts.json" <<'JSONEOF'
+{"roles": [{"name": "a", "login": true}, {"name": "b"}, {"name": "c", "super": true}, {"name": "d", "createrole": true}, {"name": "full"}],
+ "memberships": [{"member": "a", "grp": "b", "inherit": true, "set": true, "admin": false},
+                 {"member": "b", "grp": "a", "inherit": true, "set": true, "admin": false},
+                 {"member": "b", "grp": "c", "inherit": true, "set": false, "admin": true},
+                 {"member": "a", "grp": "d", "inherit": false, "set": true, "admin": false},
+                 {"member": "b", "grp": "d", "inherit": true, "set": true, "admin": false},
+                 {"member": "d", "grp": "full", "inherit": true, "set": true, "admin": false}]}
+JSONEOF
+jq -L "$ROOT/lib" 'include "members"; belongs_all(.; ["full"]; ["createrole"])' "$T/rv_facts.json" >"$T/rv_out.json" 2>"$T/rv_out.err" && ok || bad "belongs_all runs on a membership cycle" "$(head -c 300 "$T/rv_out.err")"
+check "cycle: a belongs to b, c, d and full, never to itself" jq -e '(.a | map(.role) | sort) == ["b","c","d","full"]' "$T/rv_out.json"
+check "cycle: b belongs to a (the cycle back) once" jq -e '[.b[] | select(.role == "a")] | length == 1' "$T/rv_out.json"
+check "no SET on the hop to a superuser: no SUPERUSER flag, admin option carried" jq -e '(.a[] | select(.role == "c")) | .set == false and .risky == [] and .admin == true' "$T/rv_out.json"
+check "two routes to d: direct (no INHERIT) and via b; INHERIT and SET from either route" jq -e '(.a[] | select(.role == "d")) | .how == "direct (no INHERIT); via b" and .inherits and .set and .risky == ["CREATEROLE (by SET ROLE d)"]' "$T/rv_out.json"
+check "full access gained through a nested role" jq -e '(.a[] | select(.role == "full")) | .risky == ["full (full access)"] and .direct == false' "$T/rv_out.json"
+
 echo "== --debug, symbolic link, rows left out by the role filters"
 mkdir -p "$T/tmpd"
 TMPDIR=$T/tmpd PGPASSFILE=/nonexistent PGPASSWORD=$PW_A run dbg --server "$SRV_A" --db orders -u secaudit_super --debug -o "$OUT/dbg"
@@ -858,7 +876,7 @@ members_suite() {
     [[ ${#PRINTED[@]} == 3 && "${PRINTED[0]}" == /* && -s "${PRINTED[0]}" ]] && ok || bad "$pre the full output paths are printed" "${PRINTED[*]}"
     case "$csv" in *members-of-mt_target_*) ok ;; *) bad "$pre the file name says members-of-mt_target" "$csv" ;; esac
     [[ $(head -c 3 "$csv" | od -An -tx1 | tr -d ' \n') == efbbbf ]] && ok || bad "$pre CSV starts with a UTF-8 BOM"
-    head -n1 "$csv" | grep -q '^.\?"server","port","role","member","member_type","can_login","how_it_got_in","membership_chain","inherits_without_set_role","admin_option","connected_now","risky_flags","stale_flags","collected_at"$' && ok || bad "$pre CSV header" "$(head -n1 "$csv")"
+    head -n1 "$csv" | grep -q '^.\?"server","port","role","member","member_type","can_login","how_it_got_in","membership_chain","inherits_without_set_role","admin_option","connected_now","risky_flags","stale_flags","collected_at","direction","set_role"$' && ok || bad "$pre CSV header (the older columns first, direction and set_role last)" "$(head -n1 "$csv")"
     ! grep -qi 'region' "$csv" && ok || bad "$pre no region noise in the CSV"
     grep -q "\"=\"\"$port\"\"\"" "$csv" && ok || bad "$pre the port is Excel-safe (=\"port\")"
     grep -q '"=""=mt_formula"""' "$csv" && ok || bad "$pre a member name starting with = is written as =\"...\""
@@ -867,6 +885,7 @@ members_suite() {
     if (( major >= 16 )); then want+=',"mt_noset","mt_nosetcr"'; fi
     want+=']'
     jqok "$pre every member, nested ones too, once each: $want" "$csv" "(map(.member) | sort) == ($want | sort)"
+    jqok "$pre a role that belongs to nothing has members rows only" "$csv" 'all(.[]; .direction=="members" and .role=="mt_target")'
     jqok "$pre a role hidden by role_exclude (rds*) is not listed" "$csv" 'all(.[]; .member != "rds_mt_member")'
     jqok "$pre the target is never its own member" "$csv" 'all(.[]; .member != .role)'
     jqok "$pre a direct member" "$csv" 'any(.[]; .member=="mt_direct" and .member_type=="login" and .can_login=="yes" and .how_it_got_in=="direct" and .membership_chain=="mt_direct → mt_target" and .inherits_without_set_role=="yes" and .admin_option=="no")'
@@ -915,7 +934,7 @@ members_suite() {
     grep -q 'members of mt_target: [0-9]* (' "$OUT/m_${tag}_ro.err" && ok || bad "$pre the log has the member count"
     run "m_${tag}_none" --server "$srv" --db orders --members-of mt_deep -o "$OUT/m_${tag}_none"
     [[ $(rc "m_${tag}_none") == 0 ]] && grep -q '(no members)' "$(newest "m_${tag}_none" txt)" && ok || bad "$pre a role with no member: report says so, exit 0"
-    jqok "$pre a role with no member: CSV is only the header" "$(newest "m_${tag}_none" csv)" 'length == 0'
+    jqok "$pre a role with no member: no members rows, only the roles it belongs to" "$(newest "m_${tag}_none" csv)" 'all(.[]; .direction == "belongs_to" and .member == "mt_deep") and (map(.role) | sort) == ["mt_group_ng", "mt_target"]'
     # a role that role_exclude hides can still be asked for (rds_superuser is the main use); its hidden members stay hidden
     run "m_${tag}_rds" --server "$srv" --db orders --members-of rds_superuser -o "$OUT/m_${tag}_rds"
     [[ $(rc "m_${tag}_rds") == 0 ]] && ok || bad "$pre --members-of rds_superuser works although role_exclude hides rds*" "$(head -c 300 "$OUT/m_${tag}_rds.err")"
@@ -930,12 +949,37 @@ members_suite() {
     # the full report: role names that have members are clickable
     run "m_${tag}_full" --server "$srv" --db orders -o "$OUT/m_${tag}_full"
     html=$(newest "m_${tag}_full" html)
-    grep -q 'class="rolelink" data-members="mt_target"' "$html" && ok || bad "$pre the full report marks mt_target as clickable"
-    grep -q '<template data-members-for="mt_target">' "$html" && ok || bad "$pre the full report carries the members of mt_target"
-    ! grep -q 'data-members="mt_deep"' "$html" && ok || bad "$pre a role with no members is not clickable"
-    ! grep -q '<template data-members-for="mt_deep">' "$html" && ok || bad "$pre no member list for a role with no members"
-    grep -q 'Click a role name marked &#9656; to see its members' "$html" && ok || bad "$pre the full report says how to open the members"
+    grep -q '"mt_target":{"m":\[{' "$html" && ok || bad "$pre the full report carries the members of mt_target as data"
+    grep -q '"mt_deep":{"m":\[\],"b":\[{"role":"mt_group_ng"' "$html" && ok || bad "$pre a login with no members carries the roles it belongs to"
+    ! grep -q '"postgres":{"m"' "$html" && ok || bad "$pre a role with no members that belongs to nothing has no panel"
+    ! grep -q -e 'data-text=' -e '<template data-members-for' -e '<tr data-role' "$html" && ok || bad "$pre the rows are data, not HTML (no per-row markup or search text)"
+    ! grep -q 'mt_<i>x' "$html" && grep -q 'mt_\\u003ci>x' "$html" && ok || bad "$pre a < in the data is written as \\u003c"
+    grep -q 'Click &#9656; on a role in the server rows to see its members and the roles it belongs to' "$html" && ok || bad "$pre the full report says how to open the panel"
     [[ "$(grep -c '<script' "$html")" == 1 ]] && ok || bad "$pre the members need no extra script block"
+    # the other direction: the roles a role belongs to (rv_* in tests/fixture_members.sql)
+    run "m_${tag}_rv" --server "$srv" --db orders --members-of rv_login -o "$OUT/m_${tag}_rv"
+    [[ $(rc "m_${tag}_rv") == 0 ]] && ok || bad "$pre --members-of a login exits 0" "$(head -c 300 "$OUT/m_${tag}_rv.err")"
+    csv=$(newest "m_${tag}_rv" csv); txt=$(newest "m_${tag}_rv" txt); html=$(newest "m_${tag}_rv" html)
+    jqok "$pre a login: only belongs_to rows, member = the login" "$csv" 'length > 0 and all(.[]; .direction=="belongs_to" and .member=="rv_login" and .member_type=="login" and .can_login=="yes")'
+    jqok "$pre belongs to: direct and nested roles, once each" "$csv" '(map(.role) | sort) == (["rds_superuser","rv_g1","rv_g2","rv_su","rv_top"] | sort)'
+    jqok "$pre belongs to: the direct one first, routes named" "$csv" '.[0].role=="rv_g1" and .[0].how_it_got_in=="direct" and any(.[]; .role=="rv_top" and .how_it_got_in=="via rv_g1 → rv_g2" and .membership_chain=="rv_login → rv_g1 → rv_g2 → rv_top")'
+    jqok "$pre belongs to: admin option on the route" "$csv" 'any(.[]; .role=="rv_g2" and .admin_option=="yes") and any(.[]; .role=="rv_g1" and .admin_option=="no")'
+    jqok "$pre belongs to: risky flags gained through a role" "$csv" 'any(.[]; .role=="rv_su" and .risky_flags=="SUPERUSER (by SET ROLE rv_su)") and any(.[]; .role=="rv_top" and .risky_flags=="CREATEROLE (by SET ROLE rv_top)") and any(.[]; .role=="rds_superuser" and .risky_flags=="rds_superuser (full access)") and any(.[]; .role=="rv_g1" and .risky_flags=="")'
+    jqok "$pre belongs to: inherit and SET ROLE yes on a plain chain" "$csv" 'all(.[]; .inherits_without_set_role=="yes" and .set_role=="yes")'
+    grep -q '^Roles rv_login belongs to$' "$txt" && grep -q 'RISKY, GAINED THROUGH IT' "$txt" && grep -q '^Role:        rv_login (login)$' "$txt" && ok || bad "$pre the text report lists the roles a login belongs to"
+    grep -q 'belongs to 5 roles (1 direct, 4 only through other roles; 3 risky)' "$txt" && ok || bad "$pre the text totals count the roles it belongs to" "$(grep '^Totals' "$txt")"
+    grep -q '<h2 id="belongs">Roles rv_login belongs to' "$html" && ok || bad "$pre the HTML page has the belongs-to table"
+    run "m_${tag}_rvg" --server "$srv" --db orders --members-of rv_g1 -o "$OUT/m_${tag}_rvg"
+    csv=$(newest "m_${tag}_rvg" csv); txt=$(newest "m_${tag}_rvg" txt)
+    jqok "$pre a role in the middle: members and belongs_to rows" "$csv" 'any(.[]; .direction=="members" and .role=="rv_g1" and .member=="rv_login") and any(.[]; .direction=="belongs_to" and .member=="rv_g1" and .role=="rv_g2" and .admin_option=="yes")'
+    grep -q '^Roles rv_g1 belongs to$' "$txt" && grep -q '^Members of rv_g1$' "$txt" && ok || bad "$pre the text report shows both lists"
+    jqok "$pre a member that does not inherit is still listed" "$csv" 'any(.[]; .direction=="members" and .member=="rv_noinh" and .inherits_without_set_role=="no")'
+    run "m_${tag}_rvn" --server "$srv" --db orders --members-of rv_noinh -o "$OUT/m_${tag}_rvn"
+    jqok "$pre no INHERIT: the route says so, SET ROLE still gets SUPERUSER" "$(newest "m_${tag}_rvn" csv)" 'any(.[]; .role=="rv_g1" and .inherits_without_set_role=="no" and (.how_it_got_in|test("no INHERIT"))) and any(.[]; .role=="rv_su" and .risky_flags=="SUPERUSER (by SET ROLE rv_su)")'
+    if (( major >= 16 )); then
+        run "m_${tag}_rvs" --server "$srv" --db orders --members-of rv_noset -o "$OUT/m_${tag}_rvs"
+        jqok "$pre PG16+: no SET: SET ROLE no, no SUPERUSER or CREATEROLE flag, full access still flagged (inherited)" "$(newest "m_${tag}_rvs" csv)" 'any(.[]; .role=="rv_g1" and .set_role=="no" and (.how_it_got_in|test("no SET"))) and any(.[]; .role=="rv_su" and .risky_flags=="") and any(.[]; .role=="rv_top" and .risky_flags=="") and any(.[]; .role=="rds_superuser" and .risky_flags=="rds_superuser (full access)")'
+    fi
     # one server only; one view at a time; unknown role
     run "m_${tag}_nr" --server "$srv" --db orders --members-of no_such_role_xyz; [[ $(rc "m_${tag}_nr") == 1 ]] && grep -q 'does not exist' "$OUT/m_${tag}_nr.err" && ok || bad "$pre an unknown role exits 1"
     run "m_${tag}_both" --server "$srv" --db orders --members-of mt_target --role mt_direct; [[ $(rc "m_${tag}_both") == 1 ]] && ok || bad "$pre --members-of with --role exits 1"

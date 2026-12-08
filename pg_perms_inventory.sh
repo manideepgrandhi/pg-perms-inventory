@@ -23,7 +23,8 @@
 #   --role NAME      only the rows of that role: its own and the ones it inherits (all levels)
 #   --object SPEC    reverse lookup: every role that can reach a schema or an object and how (SPEC: DB.SCHEMA.OBJECT, SCHEMA.OBJECT or SCHEMA)
 #   --members-of NAME  who is a member of a role, directly or through other roles, how the membership works (inherit / SET ROLE / admin),
-#                    whether they are connected now, and risky (SUPERUSER, rds_superuser, CREATEROLE) or stale (expired, NOLOGIN with no grants) flags
+#                    whether they are connected now, and risky (SUPERUSER, rds_superuser, CREATEROLE) or stale (expired, NOLOGIN with no grants) flags;
+#                    and the other way: every role NAME belongs to (a login shows the roles it is in, a role in the middle shows both lists)
 #
 # Read-only: every query runs in a BEGIN READ ONLY transaction with the statement_timeout from the settings file,
 # reads system catalogs only, and installs nothing on the server.
@@ -108,7 +109,10 @@ Views (the same inventory, filtered; the file names say which view):
                            joined), with how the membership works, whether the login is connected now, and flags: risky (SUPERUSER,
                            members of full_access_roles such as rds_superuser, the risky_attributes such as CREATEROLE) and stale
                            (password expired, connection limit 0, a NOLOGIN group that has members but no grants). One server only.
-                           In the full report, a role name marked with an arrow also opens its members.
+                           And the other way: every role NAME belongs to, directly or through other roles, with the route,
+                           inherit / SET ROLE, admin option and the risky flags it gains through it. A login shows the roles it is
+                           in; a role that has members and is in other roles shows both lists (CSV column direction: members or
+                           belongs_to). In the full HTML report, the arrow on a role's server row opens the same two lists.
 
 Settings (each overrides the value in pg_perms_inventory.conf for this run):
   -c, --conf FILE          Settings file                     [default: pg_perms_inventory.conf next to the script]
@@ -757,7 +761,7 @@ run_server() {
         '{view_label: $view, version_short: $v, generated_utc: $utc, scope_label: $scope, role_include: $ri, role_exclude: $re, schema_include: $si, schema_exclude: $se}')
     log_info "roles: $(jq -r '.summary | "\(.roles) (\(.logins) logins, \(.groups) group roles)"' "$TMP/bundle.json"); PUBLIC grants always included"
     if [[ -n "$MEMBERS_OF" ]]; then
-        log_info "members of $MEMBERS_OF: $(jq -r '.members_view | "\(.count) (\(.logins) logins, \(.groups) group roles; \(.direct) direct, \(.nested) only through other roles); \(.risky) risky, \(.stale) with stale flags"' "$TMP/bundle.json")"
+        log_info "members of $MEMBERS_OF: $(jq -r '.members_view | "\(.count) (\(.logins) logins, \(.groups) group roles; \(.direct) direct, \(.nested) only through other roles); \(.risky) risky, \(.stale) with stale flags; belongs to \(.belongs_count) role\(if .belongs_count == 1 then "" else "s" end) (\(.belongs_direct) direct, \(.belongs_nested) only through other roles); \(.belongs_risky) risky"' "$TMP/bundle.json")"
         [[ "$(jq -r '.summary.checked' "$TMP/bundle.json")" != 0 ]] \
             || log_warn "no database could be checked, so the 'NOLOGIN group, no grants found' flag cannot be trusted in this run"
         (( ALL_DBS )) || log_info "'NOLOGIN group, no grants found' looks only at the database of this run (--db); use --all-dbs to look at every database"

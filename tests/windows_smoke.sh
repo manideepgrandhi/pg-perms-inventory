@@ -111,6 +111,16 @@ has_cr "$MCSV" && bad "no CR in the members CSV" || ok
 PGPASSWORD=$AUDPW run memu --server "$SRV" --db orders --members-of "smoke_ü" -o "$OUT/memu"
 [[ $(rc memu) == 0 ]] && ok || bad "--members-of with a role name that is not ASCII exits 0" "rc=$(rc memu) $(tail -n 2 "$OUT/memu.err")"
 
+PGPASSWORD=$AUDPW run memrv --server "$SRV" --db orders --members-of rv_login -o "$OUT/memrv"
+[[ $(rc memrv) == 0 ]] && ok || bad "--members-of a login (the roles it belongs to) exits 0" "rc=$(rc memrv) $(tail -n 2 "$OUT/memrv.err")"
+RCSV=$(newest memrv csv); RTXT=$(newest memrv txt)
+grep -q '"rv_g2","rv_login","login","yes","via rv_g1",' "$RCSV" && grep -q '"belongs_to","yes"$' "$RCSV" && ok || bad "the roles a login belongs to are in the CSV (direction belongs_to)"
+grep -q '^Roles rv_login belongs to$' "$RTXT" && ok || bad "the text report lists the roles a login belongs to"
+has_cr "$RCSV" && bad "no CR in the belongs-to CSV" || ok
+has_cr "$RTXT" && bad "no CR in the belongs-to text report" || ok
+grep -q '"rv_g1":{"m":\[{' "$HTML" && grep -q '"b":\[{"role":"rv_g2"' "$HTML" && ok || bad "the full HTML carries both lists of rv_g1 as data"
+! grep -q $'\r' <(grep -m1 '^var PGDATA' "$HTML") && ok || bad "no CR in the HTML row data"
+
 echo "== folders and settings typed the Windows way"
 if command -v cygpath >/dev/null 2>&1; then
     WIN_OUT=$(cygpath -m -- "$OUT/win_out")

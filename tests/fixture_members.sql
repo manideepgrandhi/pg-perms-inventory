@@ -54,6 +54,28 @@ GRANT mt_crgrp TO mt_nosetcr WITH SET FALSE;
 GRANT mt_target TO mt_noinh;
 \endif
 
+-- the other direction (the roles a role belongs to): --members-of rv_login lists rv_g1 (direct) and, through it, rv_g2, rv_su, rv_top
+-- and rds_superuser. --members-of rv_g1 shows both lists. PostgreSQL refuses membership cycles, so cycles are tested on hand-made data.
+CREATE ROLE rv_login LOGIN;
+CREATE ROLE rv_g1 NOLOGIN;
+CREATE ROLE rv_g2 NOLOGIN;
+CREATE ROLE rv_su NOLOGIN SUPERUSER;                              -- SUPERUSER only by SET ROLE: risky "SUPERUSER (by SET ROLE rv_su)"
+CREATE ROLE rv_top NOLOGIN CREATEROLE;                            -- risky "CREATEROLE (by SET ROLE rv_top)"
+GRANT rv_g1 TO rv_login;
+GRANT rv_g2 TO rv_g1 WITH ADMIN OPTION;                           -- admin option on the route rv_login -> rv_g1 -> rv_g2
+GRANT rv_su TO rv_g1;
+GRANT rv_top TO rv_g2;
+GRANT rds_superuser TO rv_g2;                                     -- full access through rv_g1 -> rv_g2
+\if :v16
+CREATE ROLE rv_noinh LOGIN;                                       -- PostgreSQL 16 and later: per-grant INHERIT FALSE (SET still works)
+GRANT rv_g1 TO rv_noinh WITH INHERIT FALSE;
+CREATE ROLE rv_noset LOGIN;                                       -- PostgreSQL 16 and later: per-grant SET FALSE: no SUPERUSER, no CREATEROLE
+GRANT rv_g1 TO rv_noset WITH SET FALSE;
+\else
+CREATE ROLE rv_noinh LOGIN NOINHERIT;                             -- before 16: the NOINHERIT attribute
+GRANT rv_g1 TO rv_noinh;
+\endif
+
 \c orders
 CREATE SCHEMA mt_s;
 GRANT USAGE ON SCHEMA mt_s TO mt_target, mt_group_g;

@@ -98,6 +98,7 @@ def members_all($f; $dbf; $inc; $exc; $full; $risky):
                    routes: ($ps | map(.chain | join(" → "))),
                    direct: ($ps | any(.[]; (.chain | length) == 2)),
                    inherits: ($ps | any(.[]; .inherits)),
+                   set: ($ps | any(.[]; .set)),
                    admin: ($adm or ($r.super // false)),
                    admin_note: (if $adm then "" elif ($r.super // false) then "superuser can grant any role" else "" end),
                    shortest: ($ps | map(.chain | length) | min) }
@@ -112,3 +113,52 @@ def members_summary($list; $role):
     logins: ($list | map(select(.can_login)) | length), groups: ($list | map(select(.can_login | not)) | length),
     direct: ($list | map(select(.direct)) | length), nested: ($list | map(select(.direct | not)) | length),
     risky: ($list | map(select(.risky | length > 0)) | length), stale: ($list | map(select(.stale | length > 0)) | length) };
+
+# the other direction: every role that each role belongs to, directly or through other roles, one entry per target role.
+# How the routes work is the same as for members (mb_up walks them): inherits = the privileges come without SET ROLE on some route,
+# set = SET ROLE works all the way on some route, admin = ADMIN OPTION on a hop of some route (it can grant that membership on).
+# risky = what the role gains through that target: SUPERUSER or a risky attribute (only a SET ROLE gets those), a full_access_role.
+# Roles hidden by role_include / role_exclude are still listed as targets (memberships in excluded roles are still listed).
+def mb_up_adm($UP; $role; $chain; $inh; $set; $adm):
+  ($UP[$role] // [])[] as $e
+  | select(($chain | index($e.grp)) == null)
+  | ($chain + [$e.grp]) as $c
+  | ($inh and $e.inherit) as $i | ($set and $e.set) as $s | ($adm or $e.admin) as $a
+  | ({target: $e.grp, chain: $c, inherits: $i, set: $s, priv: ($i or $s), admin: $a},
+     mb_up_adm($UP; $e.grp; $c; $i; $s; $a));
+def belongs_all($f; $full; $risky):
+  ($f.roles | reduce .[] as $r ({}; .[$r.name] = $r)) as $R
+  | (reduce ($f.memberships // [])[] as $e ({}; .[$e.member] += [$e])) as $UP
+  | ([$full[]?] | reduce .[] as $n ({}; .[$n] = true)) as $F
+  | reduce ($UP | keys[]) as $role ({};
+      . as $acc
+      | ( [mb_up_adm($UP; $role; [$role]; true; true; false)]
+          | group_by(.target)
+          | map( .[0].target as $t | ($R[$t] // {}) as $r
+                 | sort_by([(.chain | length), (.chain | join(" → "))]) as $ps
+                 | ($ps | map(
+                       (if (.chain | length) == 2 then "direct" else "via " + (.chain[1:-1] | join(" → ")) end) as $h
+                       | ([(if .inherits then empty else "no INHERIT" end), (if .set then empty else "no SET" end)] | join(", ")) as $x
+                       | if $x == "" then $h else "\($h) (\($x))" end) | join("; ")) as $how
+                 | ($ps | any(.[]; .set)) as $set
+                 | { role: $t,
+                     role_type: (if $r.login then "login" else "group" end),
+                     how: $how,
+                     routes: ($ps | map(.chain | join(" → "))),
+                     direct: ($ps | any(.[]; (.chain | length) == 2)),
+                     inherits: ($ps | any(.[]; .inherits)),
+                     set: $set,
+                     admin: ($ps | any(.[]; .admin)),
+                     risky: [ (if ($r.super // false) and $set then "SUPERUSER (by SET ROLE \($t))" else empty end),
+                              (if $F[$t] and ($ps | any(.[]; .priv)) then "\($t) (full access)" else empty end),
+                              ( $risky[]? as $a | if ($r.super // false) | not and ($r[$a] // false) and $set then "\($a | ascii_upcase) (by SET ROLE \($t))" else empty end ) ],
+                     shortest: ($ps | map(.chain | length) | min) } )
+          | sort_by([(if .direct then 0 else 1 end), .shortest, .role])
+          | map(del(.shortest)) ) as $list
+      | if ($list | length) > 0 then $acc | .[$role] = $list else $acc end );
+
+# the summary of the roles one role belongs to (the --members-of view)
+def belongs_summary($list):
+  { belongs_to: $list, belongs_count: ($list | length),
+    belongs_direct: ($list | map(select(.direct)) | length), belongs_nested: ($list | map(select(.direct | not)) | length),
+    belongs_risky: ($list | map(select(.risky | length > 0)) | length) };

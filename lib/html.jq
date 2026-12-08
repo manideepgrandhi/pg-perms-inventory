@@ -6,8 +6,17 @@ def setpill($v): if $v == "yes" then "<span class=\"pill set\">yes</span>" else 
 def card($v; $l; $s; $cls): "<div class=\"card \($cls)\"><div class=\"v\">\($v | e)</div><div class=\"l\">\($l | e)</div><div class=\"s\">\($s | e)</div></div>";
 def opt($v; $l): "<option value=\"\($v | e)\">\($l | e)</option>";
 
-# role members (lib/members.jq): a role name that has members is a button that opens them under its row (see report.js)
-def rname($mem; $n): if ($mem | has($n)) then "<button type=\"button\" class=\"rolelink\" data-members=\"\($n | e)\" aria-expanded=\"false\" title=\"Show members of \($n | e)\">\($n | e)</button>" else ($n | e) end;
+# the privilege rows go into the page as data (see report.js): a list of the distinct values, then each column as positions in that list.
+# Values are JSON-encoded one by one so a "<" can be written as \u003c (no "</script>" can end the script early); gsub runs only where needed.
+def js: tojson | if contains("<") then gsub("<"; "\\u003c") else . end;
+def rowkeys: ["database", "level", "object_type", "schema", "object", "column", "grantee", "role_can_login", "privilege", "grantable", "granted_by", "access_path", "effective", "needs_set_role", "notes"];
+def pagedata($rows; $mem; $bel):
+  rowkeys as $K
+  | (reduce $rows[] as $r ({}; reduce $K[] as $k (.; .[$r[$k] | tostring] = 1)) | keys) as $d
+  | (reduce range(0; $d | length) as $i ({}; .[$d[$i]] = $i)) as $ix
+  | ([$rows[] | select(.object_type == "role_attribute") | .object] | unique
+     | map(. as $n | select($mem[$n] != null or $bel[$n] != null) | "\($n | js):" + ({m: ($mem[$n] // []), b: ($bel[$n] // [])} | js)) | join(",")) as $panels
+  | "{\"d\":[" + ($d | map(js) | join(",")) + "],\"c\":" + ([$K[] as $k | [$rows[] | $ix[.[$k] | tostring]]] | tojson) + ",\"mem\":{" + $panels + "}}";
 def mpill($v): if $v == "yes" then "<span class=\"pill yes\">yes</span>" elif $v == "no" then "<span class=\"pill no\">no</span>" elif $v == "unknown" then "<span class=\"pill set\">unknown</span>" else "<span class=\"muted\">-</span>" end;
 def mflags: [ (.risky[] | "<span class=\"pill risk\" title=\"Risky: \(. | e)\">\(. | e)</span>"), (.stale[] | "<span class=\"pill stale\" title=\"Stale: \(. | e)\">\(. | e)</span>") ] | if length == 0 then "<span class=\"muted\">-</span>" else join(" ") end;
 def mtable($list):
@@ -19,6 +28,14 @@ def msummary($l):
   ($l | length) as $n | ($l | map(select(.can_login)) | length) as $lg | ($l | map(select(.direct)) | length) as $d
   | "\($n) members (\($lg) logins, \($n - $lg) groups; \($d) direct, \($n - $d) only through other roles) &middot; \($l | map(select(.risky | length > 0)) | length) risky &middot; \($l | map(select(.stale | length > 0)) | length) with stale flags";
 
+def btable($list):
+  "<table class=\"members\"><thead><tr><th>Role</th><th>How it got in</th><th>Inherits without SET ROLE</th><th>SET ROLE</th><th>Admin option</th><th>Risky, gained through it</th></tr></thead><tbody>"
+  + ($list | map("<tr><td>\(.role | e) <span class=\"q\">(\(.role_type))</span></td><td class=\"wrap\">\(.how | e)</td><td>\(mpill(if .inherits then "yes" else "no" end))</td><td>\(mpill(if .set then "yes" else "no" end))</td>"
+        + "<td>\(mpill(if .admin then "yes" else "no" end))</td><td class=\"flags\">\(.stale = [] | mflags)</td></tr>") | join(""))
+  + "</tbody></table>";
+def bsummary($l):
+  ($l | length) as $n | ($l | map(select(.direct)) | length) as $d
+  | "\($n) role\(if $n == 1 then "" else "s" end) (\($d) direct, \($n - $d) only through other roles) &middot; \($l | map(select(.risky | length > 0)) | length) risky";
 . as $b
 | $b.summary as $s
 | ($b.members // {}) as $mem
@@ -40,13 +57,8 @@ def msummary($l):
           else "<span class=\"pill yes\">Checked</span>" end)
        else "<span class=\"pill set\">Not checked</span><div class=\"s\">\(.reason | e)</div>" end)
     + "</td></tr>") | join("")) as $dbrows
-| ($rows | map(
-    . as $r
-    | "<tr data-role=\"\($r.grantee | e)\" data-level=\"\($r.level | e)\" data-db=\"\($r.database | e)\" data-text=\"\([$r.database, $r.level, $r.object_type, $r.schema, $r.object, $r.column, $r.grantee, $r.privilege, $r.access_path, $r.notes, $r.granted_by, (if $r.needs_set_role == "yes" then "needs set role" else "" end), (if $r.effective == "no" then "not effective" else "" end)] | join(" ") | ascii_downcase | e)\">"
-    + "<td>\($r.database | e)</td><td>\($r.level | e)</td><td>\($r.object_type | e)</td><td>\($r.schema | e)</td><td class=\"wrap\">\(if $r.object_type | IN("role_attribute", "role_membership") then rname($mem; $r.object) else ($r.object | e) end)</td><td>\($r.column | e)</td>"
-    + "<td>\(rname($mem; $r.grantee))</td><td>\($r.role_can_login | e)</td><td class=\"wrap\">\($r.privilege | e)</td><td>\($r.grantable | e)</td><td>\($r.granted_by | e)</td>"
-    + "<td class=\"wrap\">\($r.access_path | e)</td><td>\(pill($r.effective))</td><td>\(setpill($r.needs_set_role))</td><td class=\"notes\">\($r.notes | e)</td></tr>")
-  | join("\n")) as $body
+| ($b.belongs_to // {}) as $bel
+| (if $mv == null then pagedata($rows; $mem; $bel) else "null" end) as $data
 | ("  <div class=\"cards\" style=\"margin-top:14px\">\(
     card($s.databases; "Databases"; "\($s.checked) checked, \($s.not_checked) not checked"; "c-tot")
     + card($s.roles; "Roles"; "\($s.logins) logins, \($s.groups) group roles"; "c-tot")
@@ -78,20 +90,23 @@ def msummary($l):
   <div class=\"twrap\">
     <table>
       <thead><tr><th>Database</th><th>Level</th><th>Object type</th><th>Schema</th><th>Object</th><th>Column</th><th>Grantee</th><th>Login</th><th>Privilege</th><th>Grantable</th><th>Granted by</th><th>Access path</th><th>Effective</th><th>Needs SET ROLE</th><th>Notes</th></tr></thead>
-      <tbody>
-\($body)
-      </tbody>
+      <tbody id=\"inv-body\"></tbody>
     </table>
   </div>
+  <div id=\"inv-more\" class=\"more\" hidden><span id=\"inv-more-text\"></span> <button type=\"button\" id=\"inv-more-btn\" class=\"rolejump\">Show 500 more</button></div>
 ") as $privs_html
 | ( if $mv == null then ""
-    else "  <h2 id=\"members\">Members of \($mv.role | e) <span class=\"count\">\(msummary($mv.members))</span></h2>
+    else "\(if ($mv.belongs_to // []) | length > 0 then "  <h2 id=\"belongs\">Roles \($mv.role | e) belongs to <span class=\"count\">\(bsummary($mv.belongs_to))</span></h2>
+  <p class=\"desc\">Every role \($mv.role | e) (\($mv.role_type)) is a member of, directly or through other roles. <strong>Inherits without SET ROLE</strong>: its privileges come without SET ROLE on some route. <strong>SET ROLE</strong>: SET ROLE works all the way on some route (attributes such as SUPERUSER and CREATEROLE come only that way). <strong>Admin option</strong>: a hop on the route carries ADMIN OPTION. <span class=\"pill risk\">risky</span>: what it gains through that role.</p>
+  <div class=\"twrap\">
+    " + btable($mv.belongs_to) + "
+  </div>
+" else "" end)  <h2 id=\"members\">Members of \($mv.role | e) <span class=\"count\">\(msummary($mv.members))</span></h2>
   <p class=\"desc\">Every member of \($mv.role | e), including members of its member roles. <strong>How it got in</strong>: direct, or the roles in between (alice &rarr; dev_team &rarr; app_read is &quot;via dev_team&quot;); <em>no INHERIT</em> / <em>no SET</em> say what that membership does not allow. <strong>Connected now</strong>: a session in pg_stat_activity when the report ran (PostgreSQL keeps no last-login time; <em>unknown</em> = this login cannot see other sessions). Flags: <span class=\"pill risk\">risky</span> SUPERUSER, members of full_access_roles, the risky_attributes such as CREATEROLE, held by the member or through a role it can use; <span class=\"pill stale\">stale</span> password expired, connection limit 0, a NOLOGIN group that has members but no grants in the databases of this run.</p>
   <div class=\"twrap\">
     \(if ($mv.members | length) == 0 then "<p class=\"hint\">No member (that role_include / role_exclude shows).</p>" else mtable($mv.members) end)
   </div>
 " end ) as $members_html
-| ( if $mv != null then "" else ($mem | to_entries | map("<template data-members-for=\"\(.key | e)\"><div class=\"mtitle\">Members of \(.key | e) <span class=\"q\">&middot; \(msummary(.value))</span></div>\(mtable(.value))</template>") | join("")) end ) as $store
 | "<!DOCTYPE html>
 <html lang=\"en\" data-theme=\"auto\">
 <head>
@@ -116,7 +131,7 @@ def msummary($l):
 </header>
 <main>
   <h2 id=\"databases\">Databases <span class=\"count\">\($s.databases)</span></h2>
-  <p class=\"desc\">\(if $mv != null then "The databases this run read. A NOLOGIN group counts as having grants when it owns something or holds a privilege in one of the databases that were checked." else "Click a database to filter the privilege table (click again to clear).\(if $mv == null and ($mem | length) > 0 then " Click a role name marked &#9656; to see its members (click again to close)." else "" end) Owners, superusers and members of full-access roles are listed once per database or schema, not on every object. PUBLIC grants are always shown." end)</p>
+  <p class=\"desc\">\(if $mv != null then "The databases this run read. A NOLOGIN group counts as having grants when it owns something or holds a privilege in one of the databases that were checked." else "Click a database to filter the privilege table (click again to clear).\(if (($mem | length) + ($bel | length)) > 0 then " Click &#9656; on a role in the server rows to see its members and the roles it belongs to (click again to close); a role name anywhere else takes you there." else "" end) Owners, superusers and members of full-access roles are listed once per database or schema, not on every object. PUBLIC grants are always shown." end)</p>
   <div class=\"twrap\">
     <table class=\"dblist\">
       <thead><tr><th>Database</th><th>Owner</th><th>Who can CONNECT</th><th>Roles with access</th><th>Status</th></tr></thead>
@@ -134,8 +149,9 @@ def msummary($l):
     </table>
   </div>
 " else "" end)
-\(if $mv == null then $privs_html else $members_html end)\(if $store != "" then "<div hidden>" + $store + "</div>\n" else "" end)</main>
+\(if $mv == null then $privs_html else $members_html end)</main>
 <script>
+var PGDATA = \($data);
 \($js)
 </script>
 </body>
