@@ -6,8 +6,23 @@ def setpill($v): if $v == "yes" then "<span class=\"pill set\">yes</span>" else 
 def card($v; $l; $s; $cls): "<div class=\"card \($cls)\"><div class=\"v\">\($v | e)</div><div class=\"l\">\($l | e)</div><div class=\"s\">\($s | e)</div></div>";
 def opt($v; $l): "<option value=\"\($v | e)\">\($l | e)</option>";
 
+# role members (lib/members.jq): a role name that has members is a button that opens them under its row (see report.js)
+def rname($mem; $n): if ($mem | has($n)) then "<button type=\"button\" class=\"rolelink\" data-members=\"\($n | e)\" aria-expanded=\"false\" title=\"Show members of \($n | e)\">\($n | e)</button>" else ($n | e) end;
+def mpill($v): if $v == "yes" then "<span class=\"pill yes\">yes</span>" elif $v == "no" then "<span class=\"pill no\">no</span>" elif $v == "unknown" then "<span class=\"pill set\">unknown</span>" else "<span class=\"muted\">-</span>" end;
+def mflags: [ (.risky[] | "<span class=\"pill risk\" title=\"Risky: \(. | e)\">\(. | e)</span>"), (.stale[] | "<span class=\"pill stale\" title=\"Stale: \(. | e)\">\(. | e)</span>") ] | if length == 0 then "<span class=\"muted\">-</span>" else join(" ") end;
+def mtable($list):
+  "<table class=\"members\"><thead><tr><th>Member</th><th>How it got in</th><th>Can log in</th><th>Inherits without SET ROLE</th><th>Admin option</th><th>Connected now</th><th>Flags</th></tr></thead><tbody>"
+  + ($list | map("<tr><td>\(.member | e) <span class=\"q\">(\(.member_type))</span></td><td class=\"wrap\">\(.how | e)</td><td>\(mpill(if .can_login then "yes" else "no" end))</td><td>\(mpill(if .inherits then "yes" else "no" end))</td>"
+        + "<td>\(mpill(if .admin then "yes" else "no" end))\(if .admin_note != "" then " <span class=\"q\">(\(.admin_note | e))</span>" else "" end)</td><td>\(mpill(.connected_now))</td><td class=\"flags\">\(mflags)</td></tr>") | join(""))
+  + "</tbody></table>";
+def msummary($l):
+  ($l | length) as $n | ($l | map(select(.can_login)) | length) as $lg | ($l | map(select(.direct)) | length) as $d
+  | "\($n) members (\($lg) logins, \($n - $lg) groups; \($d) direct, \($n - $d) only through other roles) &middot; \($l | map(select(.risky | length > 0)) | length) risky &middot; \($l | map(select(.stale | length > 0)) | length) with stale flags";
+
 . as $b
 | $b.summary as $s
+| ($b.members // {}) as $mem
+| $b.members_view as $mv
 | $b.rows as $rows
 | ($rows | map(select(.grantee != "") | .grantee) | unique) as $roles
 | (["server", "database", "schema", "object", "default", "fdw"] as $lorder | ($rows | map(.level) | unique) | sort_by(. as $l | ($lorder | index($l)) // 9)) as $levels
@@ -17,7 +32,7 @@ def opt($v; $l): "<option value=\"\($v | e)\">\($l | e)</option>";
      (if ($s.hidden_schemas // 0) > 0 then "\($s.hidden_schemas) schemas left out by schema_include / schema_exclude" else empty end),
      (if ($s.empty_databases // 0) > 0 then "\($s.empty_databases) checked database(s) returned 0 objects" else empty end) ] | join("; ")) as $filters
 | ($b.databases | map(
-    "<tr class=\"dbpick\" data-pick=\"\(.name | e)\" tabindex=\"0\"><td>\(.name | e)</td><td>\(.owner | e)</td><td class=\"wrap\">\(.connect_label | e)</td><td>"
+    "<tr\(if $mv == null then " class=\"dbpick\" data-pick=\"\(.name | e)\" tabindex=\"0\"" else "" end)><td>\(.name | e)</td><td>\(.owner | e)</td><td class=\"wrap\">\(.connect_label | e)</td><td>"
     + (if .checked then (.roles_with_access | e) else ((.roles_with_access | tostring) + " (from the privileges only)" | e) end)
     + "</td><td>"
     + (if .checked then
@@ -28,53 +43,11 @@ def opt($v; $l): "<option value=\"\($v | e)\">\($l | e)</option>";
 | ($rows | map(
     . as $r
     | "<tr data-role=\"\($r.grantee | e)\" data-level=\"\($r.level | e)\" data-db=\"\($r.database | e)\" data-text=\"\([$r.database, $r.level, $r.object_type, $r.schema, $r.object, $r.column, $r.grantee, $r.privilege, $r.access_path, $r.notes, $r.granted_by, (if $r.needs_set_role == "yes" then "needs set role" else "" end), (if $r.effective == "no" then "not effective" else "" end)] | join(" ") | ascii_downcase | e)\">"
-    + "<td>\($r.database | e)</td><td>\($r.level | e)</td><td>\($r.object_type | e)</td><td>\($r.schema | e)</td><td class=\"wrap\">\($r.object | e)</td><td>\($r.column | e)</td>"
-    + "<td>\($r.grantee | e)</td><td>\($r.role_can_login | e)</td><td class=\"wrap\">\($r.privilege | e)</td><td>\($r.grantable | e)</td><td>\($r.granted_by | e)</td>"
+    + "<td>\($r.database | e)</td><td>\($r.level | e)</td><td>\($r.object_type | e)</td><td>\($r.schema | e)</td><td class=\"wrap\">\(if $r.object_type | IN("role_attribute", "role_membership") then rname($mem; $r.object) else ($r.object | e) end)</td><td>\($r.column | e)</td>"
+    + "<td>\(rname($mem; $r.grantee))</td><td>\($r.role_can_login | e)</td><td class=\"wrap\">\($r.privilege | e)</td><td>\($r.grantable | e)</td><td>\($r.granted_by | e)</td>"
     + "<td class=\"wrap\">\($r.access_path | e)</td><td>\(pill($r.effective))</td><td>\(setpill($r.needs_set_role))</td><td class=\"notes\">\($r.notes | e)</td></tr>")
   | join("\n")) as $body
-| "<!DOCTYPE html>
-<html lang=\"en\" data-theme=\"auto\">
-<head>
-<meta charset=\"utf-8\">
-<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
-<title>\("PostgreSQL permissions inventory - \($b.meta.label // "\($b.meta.host):\($b.meta.port)") - \($b.meta.collected_at)" | e)</title>
-<style>
-\($css)
-</style>
-</head>
-<body>
-<header>
-  <div>
-    <h1>PostgreSQL permissions inventory</h1>
-    <p>Generated \($b.meta.collected_at | e) &middot; \($info.generated_utc | e) &middot; \($b.meta.label // "\($b.meta.host):\($b.meta.port)" | e) &middot; \($info.version_short | e) &middot; \($info.scope_label | e)\(if $info.view_label != "" then " &middot; <strong>View: " + ($info.view_label | e) + "</strong>" else "" end) &middot; read-only transaction, statement_timeout=\($b.meta.statement_timeout | e) &middot; role include: \($info.role_include | e) &middot; role exclude: \($info.role_exclude | e) (memberships in excluded roles are still listed) &middot; schema include: \($info.schema_include | e) &middot; schema exclude: \($info.schema_exclude | e)</p>
-  </div>
-  <div class=\"theme\" role=\"group\" aria-label=\"Theme\">
-    <button type=\"button\" data-theme-btn=\"auto\" aria-pressed=\"true\">Auto</button>
-    <button type=\"button\" data-theme-btn=\"light\" aria-pressed=\"false\">Light</button>
-    <button type=\"button\" data-theme-btn=\"dark\" aria-pressed=\"false\">Dark</button>
-  </div>
-</header>
-<main>
-  <h2 id=\"databases\">Databases <span class=\"count\">\($s.databases)</span></h2>
-  <p class=\"desc\">Click a database to filter the privilege table (click again to clear). Owners, superusers and members of full-access roles are listed once per database or schema, not on every object. PUBLIC grants are always shown.</p>
-  <div class=\"twrap\">
-    <table class=\"dblist\">
-      <thead><tr><th>Database</th><th>Owner</th><th>Who can CONNECT</th><th>Roles with access</th><th>Status</th></tr></thead>
-      <tbody>\($dbrows)</tbody>
-    </table>
-  </div>
-
-\(if $b.servers then
-"  <h2 id=\"servers\">Servers <span class=\"count\">\($b.servers | length)</span></h2>
-  <div class=\"twrap\">
-    <table class=\"dblist\">
-      <thead><tr><th>Server</th><th>Status</th><th>PostgreSQL</th><th>Rows</th><th>Note</th></tr></thead>
-      <tbody>" + ($b.servers | map("<tr><td>\(.label | e)</td><td>" + (if .status == "ok" then "<span class=\"pill yes\">Read</span>" else "<span class=\"pill set\">\(.status | ascii_upcase | e)</span>" end)
-        + "</td><td>\(.version | e)</td><td>\(.rows | e)</td><td class=\"wrap\">" + ((if .status == "ok" then (if .not_checked > 0 then "\(.not_checked) of \(.databases) databases not checked" else "" end) else .reason end) | e) + "</td></tr>") | join("")) + "</tbody>
-    </table>
-  </div>
-" else "" end)
-  <div class=\"cards\" style=\"margin-top:14px\">\(
+| ("  <div class=\"cards\" style=\"margin-top:14px\">\(
     card($s.databases; "Databases"; "\($s.checked) checked, \($s.not_checked) not checked"; "c-tot")
     + card($s.roles; "Roles"; "\($s.logins) logins, \($s.groups) group roles"; "c-tot")
     + card($s.rows; "Privilege rows"; "grouped by role, object and access path"; "c-tot")
@@ -110,7 +83,58 @@ def opt($v; $l): "<option value=\"\($v | e)\">\($l | e)</option>";
       </tbody>
     </table>
   </div>
-</main>
+") as $privs_html
+| ( if $mv == null then ""
+    else "  <h2 id=\"members\">Members of \($mv.role | e) <span class=\"count\">\(msummary($mv.members))</span></h2>
+  <p class=\"desc\">Every member of \($mv.role | e), including members of its member roles. <strong>How it got in</strong>: direct, or the roles in between (alice &rarr; dev_team &rarr; app_read is &quot;via dev_team&quot;); <em>no INHERIT</em> / <em>no SET</em> say what that membership does not allow. <strong>Connected now</strong>: a session in pg_stat_activity when the report ran (PostgreSQL keeps no last-login time; <em>unknown</em> = this login cannot see other sessions). Flags: <span class=\"pill risk\">risky</span> SUPERUSER, members of full_access_roles, the risky_attributes such as CREATEROLE, held by the member or through a role it can use; <span class=\"pill stale\">stale</span> password expired, connection limit 0, a NOLOGIN group that has members but no grants in the databases of this run.</p>
+  <div class=\"twrap\">
+    \(if ($mv.members | length) == 0 then "<p class=\"hint\">No member (that role_include / role_exclude shows).</p>" else mtable($mv.members) end)
+  </div>
+" end ) as $members_html
+| ( if $mv != null then "" else ($mem | to_entries | map("<template data-members-for=\"\(.key | e)\"><div class=\"mtitle\">Members of \(.key | e) <span class=\"q\">&middot; \(msummary(.value))</span></div>\(mtable(.value))</template>") | join("")) end ) as $store
+| "<!DOCTYPE html>
+<html lang=\"en\" data-theme=\"auto\">
+<head>
+<meta charset=\"utf-8\">
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">
+<title>\("PostgreSQL permissions inventory - \($b.meta.label // "\($b.meta.host):\($b.meta.port)") - \($b.meta.collected_at)" | e)</title>
+<style>
+\($css)
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>PostgreSQL permissions inventory</h1>
+    <p>Generated \($b.meta.collected_at | e) &middot; \($info.generated_utc | e) &middot; \($b.meta.label // "\($b.meta.host):\($b.meta.port)" | e) &middot; \($info.version_short | e) &middot; \($info.scope_label | e)\(if $info.view_label != "" then " &middot; <strong>View: " + ($info.view_label | e) + "</strong>" else "" end) &middot; read-only transaction, statement_timeout=\($b.meta.statement_timeout | e) &middot; role include: \($info.role_include | e) &middot; role exclude: \($info.role_exclude | e) (memberships in excluded roles are still listed) &middot; schema include: \($info.schema_include | e) &middot; schema exclude: \($info.schema_exclude | e)</p>
+  </div>
+  <div class=\"theme\" role=\"group\" aria-label=\"Theme\">
+    <button type=\"button\" data-theme-btn=\"auto\" aria-pressed=\"true\">Auto</button>
+    <button type=\"button\" data-theme-btn=\"light\" aria-pressed=\"false\">Light</button>
+    <button type=\"button\" data-theme-btn=\"dark\" aria-pressed=\"false\">Dark</button>
+  </div>
+</header>
+<main>
+  <h2 id=\"databases\">Databases <span class=\"count\">\($s.databases)</span></h2>
+  <p class=\"desc\">\(if $mv != null then "The databases this run read. A NOLOGIN group counts as having grants when it owns something or holds a privilege in one of the databases that were checked." else "Click a database to filter the privilege table (click again to clear).\(if $mv == null and ($mem | length) > 0 then " Click a role name marked &#9656; to see its members (click again to close)." else "" end) Owners, superusers and members of full-access roles are listed once per database or schema, not on every object. PUBLIC grants are always shown." end)</p>
+  <div class=\"twrap\">
+    <table class=\"dblist\">
+      <thead><tr><th>Database</th><th>Owner</th><th>Who can CONNECT</th><th>Roles with access</th><th>Status</th></tr></thead>
+      <tbody>\($dbrows)</tbody>
+    </table>
+  </div>
+
+\(if $b.servers then
+"  <h2 id=\"servers\">Servers <span class=\"count\">\($b.servers | length)</span></h2>
+  <div class=\"twrap\">
+    <table class=\"dblist\">
+      <thead><tr><th>Server</th><th>Status</th><th>PostgreSQL</th><th>Rows</th><th>Note</th></tr></thead>
+      <tbody>" + ($b.servers | map("<tr><td>\(.label | e)</td><td>" + (if .status == "ok" then "<span class=\"pill yes\">Read</span>" else "<span class=\"pill set\">\(.status | ascii_upcase | e)</span>" end)
+        + "</td><td>\(.version | e)</td><td>\(.rows | e)</td><td class=\"wrap\">" + ((if .status == "ok" then (if .not_checked > 0 then "\(.not_checked) of \(.databases) databases not checked" else "" end) else .reason end) | e) + "</td></tr>") | join("")) + "</tbody>
+    </table>
+  </div>
+" else "" end)
+\(if $mv == null then $privs_html else $members_html end)\(if $store != "" then "<div hidden>" + $store + "</div>\n" else "" end)</main>
 <script>
 \($js)
 </script>

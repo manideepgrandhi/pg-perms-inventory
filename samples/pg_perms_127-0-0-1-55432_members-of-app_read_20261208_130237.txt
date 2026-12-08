@@ -1,0 +1,26 @@
+PostgreSQL permissions inventory
+Server:      127.0.0.1:55432
+PostgreSQL:  PostgreSQL 17.12
+Generated:   2026-12-08 13:02:37 IST (2026-12-08 07:32:37 UTC)
+Scope:       database orders
+View:        members of role app_read: everyone who belongs to it, directly or through other roles
+Session:     read-only transaction, statement_timeout=30s
+Roles:       include *; exclude rds*,pg_*  (memberships in excluded roles are still listed)
+Schemas:     include *; exclude pg_catalog,information_schema,pg_toast
+Totals:      13 members of app_read (10 logins, 3 groups; 8 direct, 5 only through other roles); 5 risky; 4 with stale flags; 1 of 1 databases checked
+
+Members of app_read
+  MEMBER             HOW IT GOT IN           CAN LOG IN  INHERITS WITHOUT SET ROLE  ADMIN OPTION                        CONNECTED NOW  RISKY                                                 STALE
+  app_owner (login)  direct                  yes         yes                        no                                  no             [RISK: rds_superuser member]                          -
+  bob (login)        direct                  yes         yes                        no                                  no             -                                                     [STALE: password expired 2026-10-31]
+  carol (login)      direct                  yes         yes                        no                                  no             -                                                     [STALE: connection limit 0]
+  dba_team (group)   direct                  no          yes                        no                                  -              [RISK: rds_superuser member]                          [STALE: NOLOGIN group, 2 members, no grants found]
+  dev_team (group)   direct                  no          yes                        no                                  -              -                                                     -
+  frank (login)      direct (no INHERIT)     yes         no                         yes                                 no             [RISK: CREATEROLE]                                    -
+  grace (login)      direct (no INHERIT)     yes         no                         no                                  no             -                                                     -
+  hank (login)       direct; via dev_team    yes         yes                        no                                  no             -                                                     -
+  alice (login)      via dev_team            yes         yes                        no                                  yes            -                                                     -
+  erin (login)       via dba_team            yes         yes                        no                                  no             [RISK: rds_superuser member via dba_team]             -
+  qa_team (group)    via dev_team            no          yes                        no                                  -              -                                                     [STALE: NOLOGIN group, 1 member, no grants found]
+  root_ops (login)   via dba_team            yes         yes                        yes (superuser can grant any role)  no             [RISK: SUPERUSER; rds_superuser member via dba_team]  -
+  dave (login)       via qa_team → dev_team  yes         yes                        no                                  no             -                                                     -

@@ -734,7 +734,7 @@ run c_noexc --conf "$T/noexc.conf" --check-conf;  [[ $(rc c_noexc) == 2 ]] && gr
 psql -X -q -At -h "$T/sock_a" -p "$PORT_A" -U postgres -d postgres -v ON_ERROR_STOP=1 -v stmt_timeout=30s -f "$ROOT/lib/facts.sql" >"$T/facts_a.json"
 jq --argjson inc '["*"]' --argjson exc '[]' --argjson full '[]' --argjson masks '[]' --argjson scope '["case_db"]' \
     --argjson status '{}' --argjson owners_once true --argjson collapse true --argjson names_max 25 --slurpfile dbf "$T/emptyobj.json" -L "$ROOT/lib" --arg role "" \
-    --argjson with_public false --argjson target null --arg host h --argjson port 1 --arg collected c -f "$ROOT/lib/inventory.jq" "$T/facts_a.json" >"$T/nostatus.json" 2>"$T/nostatus.err"
+    --argjson with_public false --argjson target null --argjson risky '[]' --arg members_of "" --arg host h --argjson port 1 --arg collected c -f "$ROOT/lib/inventory.jq" "$T/facts_a.json" >"$T/nostatus.json" 2>"$T/nostatus.err"
 jq -e '.summary.checked == 0 and .summary.not_checked == 1 and (.databases[0].reason | test("no check result"))' "$T/nostatus.json" >/dev/null 2>&1 && ok || bad "a database without a check result is NOT checked" "$(head -c 300 "$T/nostatus.err")"
 
 echo "== --debug, symbolic link, rows left out by the role filters"
@@ -785,6 +785,126 @@ grep -q 'rows left out by role_include / role_exclude' "$HTML_A" && ok || bad "t
 conf_with allroles role_exclude=
 run allroles --conf "$T/allroles.conf" --server "$SRV_A" --db orders -o "$OUT/allroles"
 ! grep -q 'left out by role_include' "$OUT/allroles.err" && ok || bad "no 'left out' line when role_exclude is empty"
+
+echo "== role members: --members-of and the clickable role names (nested roles, tests/fixture_members.sql)"
+# the same checks on server A and on server B (the two may be different PostgreSQL versions)
+members_suite() {
+    local tag=$1 srv=$2 port=$3 major=$4 pw=$5 sock=$6 pre="members $1:"
+    psql -X -q -h "$sock" -p "$port" -U postgres -d postgres -v ON_ERROR_STOP=1 -f "$ROOT/tests/fixture_members.sql" >"$T/fixture_members_$tag.log" 2>&1 \
+        || { bad "$pre the members fixture loads" "$(head -c 300 "$T/fixture_members_$tag.log")"; return; }
+    # one session of mt_conn stays open while the tests run: "connected now = yes" for exactly that login
+    ( timeout 300 psql -X -q -h "$sock" -p "$port" -U mt_conn -d postgres -c 'select pg_sleep(280)' >/dev/null 2>&1 & )
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        [[ "$(psql -X -At -h "$sock" -p "$port" -U postgres -d postgres -c "select count(*) from pg_stat_activity where usename = 'mt_conn'")" == 1 ]] && break; sleep 0.3
+    done
+
+    # --- the audit login cannot see other sessions: connected now is "unknown", never a wrong "no"
+    run "m_${tag}_ro" --server "$srv" --db orders --members-of mt_target -o "$OUT/m_${tag}_ro"
+    [[ $(rc "m_${tag}_ro") == 0 ]] && ok || bad "$pre --members-of exits 0" "rc=$(rc "m_${tag}_ro") $(head -c 300 "$OUT/m_${tag}_ro.err")"
+    local csv html txt hdr col row; csv=$(newest "m_${tag}_ro" csv); html=$(newest "m_${tag}_ro" html); txt=$(newest "m_${tag}_ro" txt)
+    [[ -n "$csv" && -n "$html" && -n "$txt" ]] && ok || bad "$pre csv, html and txt are written"
+    mapfile -t PRINTED < <(printed_paths "m_${tag}_ro")
+    [[ ${#PRINTED[@]} == 3 && "${PRINTED[0]}" == /* && -s "${PRINTED[0]}" ]] && ok || bad "$pre the full output paths are printed" "${PRINTED[*]}"
+    case "$csv" in *members-of-mt_target_*) ok ;; *) bad "$pre the file name says members-of-mt_target" "$csv" ;; esac
+    [[ $(head -c 3 "$csv" | od -An -tx1 | tr -d ' \n') == efbbbf ]] && ok || bad "$pre CSV starts with a UTF-8 BOM"
+    head -n1 "$csv" | grep -q '^.\?"server","port","role","member","member_type","can_login","how_it_got_in","membership_chain","inherits_without_set_role","admin_option","connected_now","risky_flags","stale_flags","collected_at"$' && ok || bad "$pre CSV header" "$(head -n1 "$csv")"
+    ! grep -qi 'region' "$csv" && ok || bad "$pre no region noise in the CSV"
+    grep -q "\"=\"\"$port\"\"\"" "$csv" && ok || bad "$pre the port is Excel-safe (=\"port\")"
+    grep -q '"=""=mt_formula"""' "$csv" && ok || bad "$pre a member name starting with = is written as =\"...\""
+    ! grep -q '^"[^"]*","[^"]*","mt_target","=mt_formula"' "$csv" && ok || bad "$pre a formula-looking member name never reaches Excel unprotected"
+    local want='["=\"=mt_formula\"","mt_<i>x","mt_adm","mt_admin","mt_both","mt_conn","mt_cr","mt_cr_via","mt_crgrp","mt_deep","mt_direct","mt_expired","mt_group_g","mt_group_ng","mt_noinh","mt_super","mt_via_adm","mt_viag"'
+    if (( major >= 16 )); then want+=',"mt_noset","mt_nosetcr"'; fi
+    want+=']'
+    jqok "$pre every member, nested ones too, once each: $want" "$csv" "(map(.member) | sort) == ($want | sort)"
+    jqok "$pre a role hidden by role_exclude (rds*) is not listed" "$csv" 'all(.[]; .member != "rds_mt_member")'
+    jqok "$pre the target is never its own member" "$csv" 'all(.[]; .member != .role)'
+    jqok "$pre a direct member" "$csv" 'any(.[]; .member=="mt_direct" and .member_type=="login" and .can_login=="yes" and .how_it_got_in=="direct" and .membership_chain=="mt_direct → mt_target" and .inherits_without_set_role=="yes" and .admin_option=="no")'
+    jqok "$pre a member through a group names the group" "$csv" 'any(.[]; .member=="mt_viag" and .how_it_got_in=="via mt_group_g" and .membership_chain=="mt_viag → mt_group_g → mt_target")'
+    jqok "$pre a two-step route" "$csv" 'any(.[]; .member=="mt_deep" and .how_it_got_in=="via mt_group_ng" and .member_type=="login")'
+    jqok "$pre a group is shown as a group that cannot log in" "$csv" 'any(.[]; .member=="mt_group_g" and .member_type=="group" and .can_login=="no" and .connected_now=="")'
+    jqok "$pre direct and through a group: one row, both routes joined" "$csv" '[.[] | select(.member=="mt_both")] | length == 1 and (.[0].how_it_got_in=="direct; via mt_group_g") and (.[0].membership_chain=="mt_both → mt_target; mt_both → mt_group_g → mt_target")'
+    jqok "$pre a member that does not inherit" "$csv" 'any(.[]; .member=="mt_noinh" and .inherits_without_set_role=="no" and (.how_it_got_in|test("no INHERIT")))'
+    if (( major >= 16 )); then
+        jqok "$pre PG16+: a grant without SET says so" "$csv" 'any(.[]; .member=="mt_noset" and (.how_it_got_in|test("no SET")) and .inherits_without_set_role=="yes")'
+    fi
+    if (( major >= 16 )); then
+        jqok "$pre PG16+: CREATEROLE through a membership without SET is not usable, so not flagged" "$csv" 'any(.[]; .member=="mt_nosetcr" and .risky_flags=="" and (.how_it_got_in|test("no SET")))'
+    fi
+    jqok "$pre ADMIN OPTION" "$csv" 'any(.[]; .member=="mt_admin" and .admin_option=="yes") and any(.[]; .member=="mt_direct" and .admin_option=="no")'
+    jqok "$pre a superuser can grant any role" "$csv" 'any(.[]; .member=="mt_super" and (.admin_option|test("^yes \\(superuser")))'
+    jqok "$pre risky: SUPERUSER" "$csv" 'any(.[]; .member=="mt_super" and (.risky_flags|test("SUPERUSER")))'
+    jqok "$pre risky: rds_superuser member (full_access_roles), direct and through a group" "$csv" 'any(.[]; .member=="mt_adm" and .risky_flags=="rds_superuser member") and any(.[]; .member=="mt_via_adm" and .risky_flags=="rds_superuser member via mt_adm")'
+    jqok "$pre risky: CREATEROLE held, and CREATEROLE through a group" "$csv" 'any(.[]; .member=="mt_cr" and .risky_flags=="CREATEROLE") and any(.[]; .member=="mt_cr_via" and .risky_flags=="member of mt_crgrp (CREATEROLE)")'
+    jqok "$pre a member with nothing risky has an empty risky column" "$csv" 'any(.[]; .member=="mt_direct" and .risky_flags=="") and any(.[]; .member=="mt_viag" and .risky_flags=="")'
+    jqok "$pre stale: password expired (with the date), connection limit 0" "$csv" 'any(.[]; .member=="mt_expired" and .stale_flags=="password expired 2020-01-01") and any(.[]; .member=="mt_direct" and .stale_flags=="connection limit 0")'
+    jqok "$pre stale: a NOLOGIN group with members and no grants" "$csv" 'any(.[]; .member=="mt_group_ng" and .stale_flags=="NOLOGIN group, 1 member, no grants found")'
+    jqok "$pre a NOLOGIN group that holds a grant is not stale" "$csv" 'any(.[]; .member=="mt_group_g" and .stale_flags=="")'
+    jqok "$pre a login is never flagged as a NOLOGIN group" "$csv" 'all(.[]; .member_type=="group" or (.stale_flags | test("NOLOGIN") | not))'
+    jqok "$pre connected now is unknown when the login cannot see other sessions" "$csv" 'all(.[]; .member_type=="group" or .connected_now=="unknown")'
+    # text and HTML
+    grep -q '^View:        members of role mt_target' "$txt" && ok || bad "$pre the text report names the view"
+    grep -q '^Totals:      [0-9]* members of mt_target' "$txt" && ok || bad "$pre the text report has the totals line"
+    grep -q '^Members of mt_target$' "$txt" && grep -q 'CONNECTED NOW' "$txt" && ok || bad "$pre the text report has the members table"
+    ! grep -q '^Databases$' "$txt" && ok || bad "$pre the text members view has no database list"
+    hdr=$(grep -m1 '^  MEMBER ' "$txt"); col=${hdr%%CAN LOG IN*}; row=$(grep -A1 -m1 '^  MEMBER ' "$txt" | tail -n1)
+    [[ "${row:${#col}:2}" == "ye" || "${row:${#col}:2}" == "no" ]] && ok || bad "$pre the text table columns line up" "$hdr / $row"
+    grep -q '\[RISK: SUPERUSER' "$txt" && grep -q '\[STALE: password expired 2020-01-01\]' "$txt" && ok || bad "$pre the text report shows the risky and stale flags"
+    grep -q '<table class="members">' "$html" && grep -q 'View: members of role mt_target' "$html" && ok || bad "$pre the HTML has the members table and names the view"
+    ! grep -q 'class="dbpick"' "$html" && ! grep -q '<div class="toolbar">' "$html" && ok || bad "$pre the members page has no filter bar and no clickable database rows"
+    grep -q 'mt_&lt;i&gt;x' "$html" && ! grep -q 'mt_<i>x' "$html" && ok || bad "$pre HTML escapes a member name"
+    grep -q 'class="pill risk"' "$html" && grep -q 'class="pill stale"' "$html" && ok || bad "$pre the HTML shows risky and stale pills"
+    ! grep -q -e "$pw" "$csv" "$html" "$txt" "$OUT/m_${tag}_ro.err" && ok || bad "$pre no password in the output"
+    grep -q 'connected now: unknown' "$OUT/m_${tag}_ro.err" && ok || bad "$pre the log says why connected now is unknown"
+    # a login that can see every session: connected now yes / no
+    PGPASSFILE=/nonexistent PGPASSWORD=$pw run "m_${tag}_su" --server "$srv" --db orders -u secaudit_super --members-of mt_target -o "$OUT/m_${tag}_su"
+    [[ $(rc "m_${tag}_su") == 0 ]] && ok || bad "$pre superuser login: exits 0" "$(head -c 300 "$OUT/m_${tag}_su.err")"
+    csv=$(newest "m_${tag}_su" csv)
+    jqok "$pre connected now: yes for the login with a session, no for the others, empty for groups" "$csv" 'any(.[]; .member=="mt_conn" and .connected_now=="yes") and any(.[]; .member=="mt_direct" and .connected_now=="no") and any(.[]; .member=="mt_adm" and .connected_now=="")'
+    # a member count that fits the log, and a role with no member
+    grep -q 'members of mt_target: [0-9]* (' "$OUT/m_${tag}_ro.err" && ok || bad "$pre the log has the member count"
+    run "m_${tag}_none" --server "$srv" --db orders --members-of mt_deep -o "$OUT/m_${tag}_none"
+    [[ $(rc "m_${tag}_none") == 0 ]] && grep -q '(no members)' "$(newest "m_${tag}_none" txt)" && ok || bad "$pre a role with no member: report says so, exit 0"
+    jqok "$pre a role with no member: CSV is only the header" "$(newest "m_${tag}_none" csv)" 'length == 0'
+    # a role that role_exclude hides can still be asked for (rds_superuser is the main use); its hidden members stay hidden
+    run "m_${tag}_rds" --server "$srv" --db orders --members-of rds_superuser -o "$OUT/m_${tag}_rds"
+    [[ $(rc "m_${tag}_rds") == 0 ]] && ok || bad "$pre --members-of rds_superuser works although role_exclude hides rds*" "$(head -c 300 "$OUT/m_${tag}_rds.err")"
+    jqok "$pre rds_superuser: mt_adm and, through it, mt_via_adm" "$(newest "m_${tag}_rds" csv)" 'any(.[]; .member=="mt_adm" and .how_it_got_in=="direct") and any(.[]; .member=="mt_via_adm" and .how_it_got_in=="via mt_adm") and all(.[]; .member != "rdsadmin")'
+    # risky_attributes comes from the settings file
+    conf_with "m_${tag}_noattr" risky_attributes=
+    run "m_${tag}_noattr" --conf "$T/m_${tag}_noattr.conf" --server "$srv" --db orders --members-of mt_target -o "$OUT/m_${tag}_noattr"
+    jqok "$pre risky_attributes empty: CREATEROLE is not flagged, SUPERUSER still is" "$(newest "m_${tag}_noattr" csv)" 'any(.[]; .member=="mt_cr" and .risky_flags=="") and any(.[]; .member=="mt_super" and .risky_flags=="SUPERUSER")'
+    conf_with "m_${tag}_createdb" risky_attributes=createdb
+    run "m_${tag}_createdb" --conf "$T/m_${tag}_createdb.conf" --server "$srv" --db orders --members-of mt_target -o "$OUT/m_${tag}_createdb"
+    jqok "$pre risky_attributes = createdb (any case) flags CREATEDB, not CREATEROLE" "$(newest "m_${tag}_createdb" csv)" 'all(.[]; .risky_flags | test("CREATEROLE") | not)'
+    # the full report: role names that have members are clickable
+    run "m_${tag}_full" --server "$srv" --db orders -o "$OUT/m_${tag}_full"
+    html=$(newest "m_${tag}_full" html)
+    grep -q 'class="rolelink" data-members="mt_target"' "$html" && ok || bad "$pre the full report marks mt_target as clickable"
+    grep -q '<template data-members-for="mt_target">' "$html" && ok || bad "$pre the full report carries the members of mt_target"
+    ! grep -q 'data-members="mt_deep"' "$html" && ok || bad "$pre a role with no members is not clickable"
+    ! grep -q '<template data-members-for="mt_deep">' "$html" && ok || bad "$pre no member list for a role with no members"
+    grep -q 'Click a role name marked &#9656; to see its members' "$html" && ok || bad "$pre the full report says how to open the members"
+    [[ "$(grep -c '<script' "$html")" == 1 ]] && ok || bad "$pre the members need no extra script block"
+    # one server only; one view at a time; unknown role
+    run "m_${tag}_nr" --server "$srv" --db orders --members-of no_such_role_xyz; [[ $(rc "m_${tag}_nr") == 1 ]] && grep -q 'does not exist' "$OUT/m_${tag}_nr.err" && ok || bad "$pre an unknown role exits 1"
+    run "m_${tag}_both" --server "$srv" --db orders --members-of mt_target --role mt_direct; [[ $(rc "m_${tag}_both") == 1 ]] && ok || bad "$pre --members-of with --role exits 1"
+    run "m_${tag}_obj" --server "$srv" --db orders --members-of mt_target --object public; [[ $(rc "m_${tag}_obj") == 1 ]] && ok || bad "$pre --members-of with --object exits 1"
+    run "m_${tag}_emp" --server "$srv" --db orders --members-of ""; [[ $(rc "m_${tag}_emp") == 1 ]] && ok || bad "$pre an empty --members-of exits 1"
+    printf '%s\n%s\n' "$SRV_A" "$SRV_B" >"$T/m_${tag}_two.txt"
+    run "m_${tag}_multi" --servers-file "$T/m_${tag}_two.txt" --all-dbs --members-of mt_target; [[ $(rc "m_${tag}_multi") == 1 ]] && grep -q 'one server at a time' "$OUT/m_${tag}_multi.err" && ok || bad "$pre --members-of with a servers file exits 1 with a clear message"
+    # the members runs stay read-only: no statement was refused by the read-only transaction
+    ! grep -q 'cannot execute .* in a read-only transaction' "$T/server_$tag.log" && ok || bad "$pre no statement was refused by the read-only transaction"
+    pkill -f "pg_sleep(280)" 2>/dev/null || true
+}
+members_suite a "$SRV_A" "$PORT_A" "$MAJOR_A" "$PW_A" "$T/sock_a"
+members_suite b "$SRV_B" "$PORT_B" "$MAJOR_B" "$PW_B" "$T/sock_b"
+# bad settings
+conf_with badrisky risky_attributes=superuserx
+run c_badrisky --conf "$T/badrisky.conf" --check-conf; [[ $(rc c_badrisky) == 2 ]] && grep -q 'risky_attributes' "$OUT/c_badrisky.err" && ok || bad "an unknown risky_attributes value exits 2" "rc=$(rc c_badrisky)"
+conf_with goodrisky 'risky_attributes=CreateRole, bypassrls'
+run c_goodrisky --conf "$T/goodrisky.conf" --check-conf; [[ $(rc c_goodrisky) == 0 ]] && ok || bad "risky_attributes accepts any case and several values" "$(head -c 200 "$OUT/c_goodrisky.err")"
+grep -v '^risky_attributes' "$CONF" >"$T/norisky.conf"
+run c_norisky --conf "$T/norisky.conf" --check-conf; [[ $(rc c_norisky) == 2 ]] && ok || bad "a settings file without risky_attributes exits 2 (every setting must be in the file)"
 
 echo "== optional: the HTML in a real browser"
 PYPW=${PYTHON_PLAYWRIGHT:-python3}

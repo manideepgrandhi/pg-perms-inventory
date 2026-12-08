@@ -49,6 +49,29 @@ with sync_playwright() as p:
     for theme in ("light", "dark", "auto"):
         pg.locator(f'[data-theme-btn="{theme}"]').click()
         expect(f"theme {theme}", pg.evaluate("document.documentElement.getAttribute('data-theme')"), theme)
+    # role members: a role name marked with an arrow opens its members under its row, no new screen, and closes again
+    links = pg.locator("button.rolelink")
+    if links.count() > 0:
+        first = links.first
+        name = first.get_attribute("data-members")
+        expect("members rows closed at start", pg.locator("tr.mrow").count(), 0)
+        first.click()
+        expect("a click on a role name opens one members row", pg.locator("tr.mrow").count(), 1)
+        expect("the button says it is open", first.get_attribute("aria-expanded"), "true")
+        if name not in pg.locator("tr.mrow .mtitle").first.inner_text():
+            fails.append(f"members row does not belong to {name}")
+        if pg.locator("tr.mrow table.members tbody tr").count() == 0:
+            fails.append("the members row has no member")
+        expect("the members open under the row they belong to", pg.evaluate("document.querySelector('tr.mrow').previousElementSibling.contains(document.querySelector('button.rolelink[aria-expanded=true]'))"), True)
+        first.click()
+        expect("a second click closes the members row", pg.locator("tr.mrow").count(), 0)
+        if links.count() > 1:
+            links.nth(0).click(); links.nth(1).click()
+            expect("opening another role closes the first", pg.locator("tr.mrow").count(), 1)
+        pg.select_option("#f-level", "server")
+        expect("a filter change closes an open members row", pg.locator("tr.mrow").count(), 0)
+        pg.select_option("#f-level", "")
+        expect("the filters still work after members were opened", rows(), total)
     expect("script elements in the page (only ours)", pg.evaluate("document.querySelectorAll('script').length"), 1)
     expect("JavaScript errors", errors, [])
     b.close()

@@ -17,7 +17,7 @@ The views: one role (`--role app_user`), who can reach one object (`--object ord
 ![HTML report: who can reach orders.public.orders](samples/report-object-lookup.png)
 ![HTML report: three servers, one unreachable](samples/report-multi-server.png)
 
-Sample output from the test fixture (fake roles, including some with hostile names on purpose) is in [samples/](samples/): the `*_20261203_125758*` full inventory, the `--role` and `--object` views, the combined several-server report, and the screenshots (`report-light.png`, `report-dark.png`, `report-light-objects.png`, `report-role.png`, `report-object-lookup.png`, `report-multi-server.png`). Commands with real output are in [EXAMPLES.md](EXAMPLES.md). What changed in each release is in [CHANGELOG.md](CHANGELOG.md), and on the [What's new](https://manideepgrandhi.github.io/pg-perms-inventory/) page after this release is published.
+Sample output from the test fixture (fake roles, including some with hostile names on purpose) is in [samples/](samples/): the `*_20261203_125758*` full inventory, the `--role` and `--object` views, the combined several-server report, the `--members-of app_read` view, and the screenshots (`report-members-of.png`, `report-members-expanded.png`, `report-light.png`, `report-dark.png`, `report-light-objects.png`, `report-role.png`, `report-object-lookup.png`, `report-multi-server.png`). Commands with real output are in [EXAMPLES.md](EXAMPLES.md). What changed in each release is in [CHANGELOG.md](CHANGELOG.md), and on the [What's new](https://manideepgrandhi.github.io/pg-perms-inventory/) page after this release is published.
 
 ## What it lists
 
@@ -81,6 +81,7 @@ cp pg_perms_inventory.conf my.conf          # optional: the file next to the scr
 | `--servers-file FILE` | Several servers, instead of `--server` (see *Several servers*). |
 | `--role NAME` / `--with-public` | Only that role's rows, own and inherited, at every level; with `--with-public` the PUBLIC rows too (see *Views*). |
 | `--object SPEC` | Who can reach a schema or an object, and how (see *Views*). |
+| `--members-of NAME` | Who is a member of a role, directly or through other roles, with risky and stale flags (see *Role members*). One server only. |
 | `--email` / `--no-email` | Send, or do not send, the summary by e-mail for this run (see *E-mail*). |
 | `-c, --conf FILE` | Settings file (default: `pg_perms_inventory.conf` next to the script). |
 | `--port N` | Port, instead of `default_port`. `--server HOST:PORT` wins over `default_port`; giving a different `--port` as well is an error. |
@@ -144,6 +145,21 @@ Both views use the same inventory, filtered; the file names carry the view (`pg_
 * **`--object SPEC`**: the reverse lookup. `SPEC` is `DB.SCHEMA.OBJECT`, `SCHEMA.OBJECT` (needs `--db` or `--all-dbs`) or `SCHEMA`; put double quotes around a part that holds a dot (`'"my.schema".orders'`); names are never patterns (`*` is a name). An object is a table, view, materialized view, sequence, function or procedure (found by name, without the argument list), type or foreign table. The report lists every role that can reach it and how: direct grants, group chains, `PUBLIC`, the owner once and the roles that reach the owner through memberships, superusers and `rds_superuser` / `full_access_roles` members (database-level rows), predefined roles, column-level grants, and row-level security policies with their expressions. For the **way in** it also holds the database `CONNECT` rows and the schema rows (`USAGE`, owner, ...). `SCHEMA` alone gives the way in and the schema rows, without the objects. With `--all-dbs` every checked database that has the object is listed. It does not say that the role can really use the object: read the access path, `effective`, and the schema `USAGE` row.
 * **Errors**: an unknown role, database, schema or object, a malformed `SPEC`, or a database that cannot be checked, prints a clear message, writes nothing and exits **1**. When the settings file hides the schema (`schema_include` / `schema_exclude`) the message says so.
 
+### Role members: `--members-of`
+
+`--members-of ROLE` answers "who belongs to this role?": every member, directly or through other roles, one row per member with the routes joined (`direct; via dev_team`) and the chain of each route in the CSV. It is a view of its own (not combined with `--role` or `--object`), works on one server at a time, and the role may be one that `role_exclude` hides (`--members-of rds_superuser` is the quick "who has it?"). Members that `role_exclude` hides stay out of the list. Files: `pg_perms_HOST_members-of-ROLE_*` (CSV, HTML, text; the header says `View: members of role ...`; the paths are printed). The CSV is Excel-safe like the others and has no banner line.
+
+Columns: how it got in (`direct`, `via` the roles in between, `(no INHERIT)` / `(no SET)` when the membership does not allow it; PostgreSQL 16 keeps these per grant, 14 and 15 use the member's INHERIT attribute and always allow SET ROLE), can log in, inherits without SET ROLE, admin option (a superuser can always grant any role), connected now, and the flags:
+
+* **Connected now** is `yes` or `no` from `pg_stat_activity` at the time of the run (the report's own session does not count), and `-` for a group. It is only a plain column: PostgreSQL keeps no last-login time, so it does not say "never used". A login that cannot see other people's sessions (it needs `pg_read_all_stats`, or superuser) gets `unknown`, and the log says why.
+* **Risky**: `SUPERUSER`; membership of a `full_access_roles` role such as `rds_superuser` (directly or through other roles); an attribute from `risky_attributes` (default `CREATEROLE`) that the member has, or can reach with `SET ROLE` (an attribute is not inherited, so a membership without SET does not count).
+* **Stale**: `password expired DATE` and `connection limit 0` on a login; for a NOLOGIN group, `NOLOGIN group, N members, no grants found` when it has members but holds no privilege of its own: it owns nothing and is granted nothing at any level (database, tablespace, parameter, schema, object, column, default privilege, foreign data, policy) in the databases of the run. Normal group roles that hold grants get no flag, and neither do predefined and `full_access_roles` roles. With `--db` only that database is read: use `--all-dbs` before you act on the flag, and `schema_include` / `schema_exclude` also decide what is seen.
+
+In the full HTML report, a role name that has members is marked with an arrow (Grantee column, and the Object column of the role rows). A click opens its members under the row, a second click closes them. There is no new screen, and the CSV and text reports of the full inventory are unchanged. The combined report of several servers has no members. Examples with output: [EXAMPLES.md](EXAMPLES.md) 18 and 19.
+
+![HTML report: members of app_read](samples/report-members-of.png)
+![Full HTML report with the members of app_read open](samples/report-members-expanded.png)
+
 ### E-mail
 
 Set `email = yes` (or give `--email`; `--no-email` turns it off for one run) and fill `alert_emails` (recipients, comma-separated), optionally `alert_from` and `mail_command`. After the reports are written the script sends one message: rows by level, how many need SET ROLE, which databases were not checked, which servers were not read, and the full paths of the reports; for a several-server run, the combined report. It uses the mail program on the box: `mail_command` (one command or path, no arguments), or the first of `sendmail`, `/usr/sbin/sendmail`, `/usr/lib/sendmail`, `mail`, `mailx`. With `sendmail` (a command whose name starts with `sendmail`) the message is a complete MIME mail with the reports attached; any other command is run as `COMMAND -s SUBJECT [-r FROM] RECIPIENTS` and gets the text only. The reports hold no password or secret value (masking), so the mail does not either. If sending fails (no mail program, or it exits with an error) the reports stay, a warning says why, and the exit code is **7**.
@@ -163,13 +179,14 @@ GRANT CONNECT ON DATABASE orders TO secaudit_ro;
 
 * **`CONNECT`** on each database you want checked. Without it the database is listed as **Not checked**. Schemas, objects, default privileges and foreign data are read through a connection to each database (a second, separate connection per database), with `SELECT`s on the system catalogs only; no `USAGE` on the schemas is needed. The server-level queries run in the `maintenance_db` (default `postgres`), so the login needs `CONNECT` there too (`PUBLIC` has it by default).
 * **`pg_read_all_settings`**: recommended for the whole tool family (the sister tool `pg-security-audit` reads server settings with it) and for the settings checks planned for later releases. **This release does not need it**: the tests run the inventory as a plain login that is a member of nothing and get the same rows. If it is missing the script still runs, and says nothing about it.
+* **`pg_read_all_stats`**: optional. Only the *Connected now* column of the members views (`--members-of`) needs it: without it the login sees only its own sessions, and the column says `unknown`.
 * No superuser, no `rds_superuser`, no write privilege of any kind.
 
 ## Read-only guarantee
 
 * Every query runs in one `BEGIN READ ONLY` transaction (it can change nothing, so the final `COMMIT` has nothing to commit); the session also starts with `default_transaction_read_only = on`.
 * `statement_timeout` (setting) is set inside the transaction, so a slow server cannot hold the audit login for long.
-* The script only runs `SELECT`s against the catalogs (`pg_roles`, `pg_auth_members`, `pg_database`, `pg_tablespace`, `pg_db_role_setting`, `pg_parameter_acl`, and per database `pg_namespace`, `pg_class`, `pg_attribute`, `pg_proc`, `pg_type`, `pg_language`, `pg_policy`, `pg_default_acl`, `pg_foreign_*`, `pg_user_mappings`). It never reads table data.
+* The script only runs `SELECT`s against the catalogs (`pg_roles`, `pg_auth_members`, `pg_stat_activity` (client sessions per login, for "connected now"), `pg_database`, `pg_tablespace`, `pg_db_role_setting`, `pg_parameter_acl`, and per database `pg_namespace`, `pg_class`, `pg_attribute`, `pg_proc`, `pg_type`, `pg_language`, `pg_policy`, `pg_default_acl`, `pg_foreign_*`, `pg_user_mappings`). It never reads table data.
 * The test suite reads the server log after a run and fails if the audit login ran anything but reads.
 * Report files are created with mode `600`.
 
@@ -191,6 +208,7 @@ Every setting is in this one file and **every setting must be present**: the scr
 | `role_include` / `role_exclude` | `*` / `rds*,pg_*` | Roles shown as grantees. Memberships in an excluded group (for example `rds_superuser`) are still shown on the member. |
 | `full_access_roles` | `rds_superuser` | Members have full access, like a superuser. Shown once per database. |
 | `owners_once` | `yes` | `yes`: owner, superuser, full-access role members and members of the owner role are shown once as `ALL`. `no`: no `ALL` summary rows; the owner's own grants are listed like any other grant. |
+| `risky_attributes` | `CREATEROLE` | Role attributes that make a member risky in the members views, besides `SUPERUSER` and members of `full_access_roles`. Any of `CREATEROLE`, `CREATEDB`, `REPLICATION`, `BYPASSRLS` (any case), comma-separated; empty = only `SUPERUSER` and `full_access_roles`. |
 | `schema_include` / `schema_exclude` | `*` / `pg_catalog,information_schema,pg_toast` | Schemas listed at the schema, object and default levels: matching the include list and not the exclude list. Temporary schemas are never listed. |
 | `collapse_same_schema` | `yes` | One `all tables (N)` row when a role holds the same privileges on every table (view, sequence, ...) of a schema. |
 | `collapse_names_max` | `25` | How many names the note of a collapsed row lists before `... and N more`. |
@@ -211,6 +229,8 @@ Every setting is in this one file and **every setting must be present**: the scr
 **HTML** (`.html`, one file, no external resources): the database list at the top with a status and a click-to-filter row for each database; summary cards; filters for Role, Level, Database and free text; Auto / Light / Dark theme; the server is shown as `host:port`. Names from the server are escaped.
 
 **TXT** (`.txt`): the same content for a terminal or a ticket.
+
+**`--members-of` files** (see *Role members*): CSV columns `server, port, role, member, member_type, can_login, how_it_got_in, membership_chain, inherits_without_set_role, admin_option, connected_now, risky_flags, stale_flags, collected_at`; the HTML and text reports have the same header as above and the members table in place of the privilege table.
 
 ## Troubleshooting
 

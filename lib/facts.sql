@@ -18,6 +18,7 @@ SELECT coalesce(json_agg(json_build_object(
            'valid_until', CASE WHEN r.rolvaliduntil IS NULL THEN NULL
                                WHEN isfinite(r.rolvaliduntil) THEN to_char(r.rolvaliduntil AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS "UTC"')
                                ELSE r.rolvaliduntil::text END,
+           'expired', (r.rolvaliduntil IS NOT NULL AND r.rolvaliduntil < now()),
            'predefined', r.oid < 16384) ORDER BY r.rolname), '[]') AS roles
 FROM pg_roles r \gset
 
@@ -93,6 +94,12 @@ SELECT coalesce(json_agg(json_build_object(
 FROM pg_database d
 JOIN pg_roles o ON o.oid = d.datdba \gset
 
+-- client sessions right now, per login (for "connected now" in the members views; this run's own session is not counted). A login without pg_read_all_stats (or superuser)
+-- can see only its own sessions in pg_stat_activity, so the answer says whether the others are visible. Postgres keeps no last-login time.
+SELECT pg_has_role(current_user, 'pg_read_all_stats', 'USAGE') AS sessions_visible \gset
+SELECT coalesce(json_agg(json_build_object('user', a.usename, 'count', a.n) ORDER BY a.usename), '[]') AS sessions
+FROM (SELECT usename, count(*) AS n FROM pg_stat_activity WHERE backend_type = 'client backend' AND usename IS NOT NULL AND pid <> pg_backend_pid() GROUP BY usename) a \gset
+
 SELECT json_build_object(
     'version', version(),
     'version_num', current_setting('server_version_num')::int,
@@ -101,6 +108,8 @@ SELECT json_build_object(
     'statement_timeout', current_setting('statement_timeout'),
     'in_recovery', pg_is_in_recovery(),
     'has_read_all_settings', pg_has_role(current_user, 'pg_read_all_settings', 'member'),
+    'sessions_visible', :'sessions_visible'::boolean,
+    'sessions', :'sessions'::json,
     'roles', :'roles'::json,
     'memberships', :'memberships'::json,
     'role_settings', :'role_settings'::json,
