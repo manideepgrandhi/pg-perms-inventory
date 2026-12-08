@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: shellcheck
-        run: shellcheck pg_perms_inventory.sh tests/run_tests.sh
+        run: shellcheck pg_perms_inventory.sh tests/run_tests.sh tests/windows_smoke.sh
 
   tests:
     runs-on: ubuntu-latest
@@ -99,3 +99,41 @@ jobs:
           PG_BINDIR: /usr/lib/postgresql/${{ matrix.a }}/bin
           PG_BINDIR_B: /usr/lib/postgresql/${{ matrix.b }}/bin
         run: tests/run_tests.sh
+
+  # The script as the DBA runs it on Windows: Git Bash with the native psql.exe and jq.exe, against a real PostgreSQL server that the
+  # runner image already has installed (PostgreSQL 17; the job starts its own throw-away server from those binaries on port 55440).
+  # tests/windows_smoke.sh checks CR+LF handling, every way to give the password, C:\ paths, UTF-8 role names and the Excel-safe CSV.
+  windows:
+    runs-on: windows-latest
+    needs: shellcheck
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { jq: "image" }   # the jq that comes with the runner image (1.8.x)
+          - { jq: "1.6", jq_url: "https://github.com/jqlang/jq/releases/download/jq-1.6/jq-win64.exe", jq_sha: a51d36968dcbdeabb3142c6f5cf9b401a65dc3a095f3144bd0c118d5bb192753 }
+    name: windows (Git Bash, PostgreSQL 17, jq ${{ matrix.jq }})
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install jq ${{ matrix.jq }} (checksum checked)
+        if: matrix.jq != 'image'
+        run: |
+          mkdir -p "$HOME/tools"
+          curl -fsSL -o "$HOME/tools/jq.exe" "${{ matrix.jq_url }}"
+          echo "${{ matrix.jq_sha }}  $HOME/tools/jq.exe" | sha256sum -c -
+          echo "$HOME/tools" >> "$GITHUB_PATH"
+      - name: Versions and line ends of the checkout
+        run: |
+          uname -s; bash --version | head -n1
+          command -v jq; jq --version
+          [ "${{ matrix.jq }}" = image ] || [ "$(jq --version)" = "jq-${{ matrix.jq }}" ]
+          echo "PGBIN=$PGBIN"; "$PGBIN/psql.exe" --version
+          git config --get core.autocrlf || echo "core.autocrlf is not set"
+          if grep -q $'\r' pg_perms_inventory.sh; then echo "the script was checked out with CR+LF"; exit 1; else echo "the script was checked out with LF (.gitattributes)"; fi
+      - name: Smoke test under Git Bash
+        env:
+          PG_PORT: "55440"
+        run: PG_BINDIR="$PGBIN" tests/windows_smoke.sh

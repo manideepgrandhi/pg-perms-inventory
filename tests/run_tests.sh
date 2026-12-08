@@ -355,6 +355,57 @@ grep -q -e "--port $PORT_B" "$T/aws.args" 2>/dev/null && ok || bad "the IAM toke
 grep -q -e '--hostname 127.0.0.1' -e '--username secaudit_ro' -e '--region eu-west-1' "$T/aws.args" 2>/dev/null && ok || bad "the IAM token call has host, user and region"
 ! grep -q "$PW_B" "$OUT/iam.err" "$OUT/iam.out" && ok || bad "the IAM token is not printed"
 
+echo "== Windows Git Bash: jq.exe and psql.exe end every line with CR+LF (stand-in programs on the PATH)"
+# The shims call the real jq / psql and add a CR before every line feed. Modes, set per run in CRLF_JQ / CRLF_PSQL:
+#   CRLF_JQ=names  only the database list (jq -r '.[]') gets CRs: the exact failure seen on Windows ("no check result")
+#   CRLF_JQ=all    every jq output gets CRs;  CRLF_PSQL=1  psql output and psql errors get CRs
+#   CRLF_JQ=break  the database list comes back with an X added to every name (proves the error message names the database)
+mkdir -p "$WORK/crlf"
+REAL_JQ=$(command -v jq); REAL_PSQL=$(command -v psql)
+cat >"$WORK/crlf/jq" <<SHIM
+#!/usr/bin/env bash
+case "\${CRLF_JQ:-}:\$*" in
+    all:*|names:"-r .[]") "$REAL_JQ" "\$@" | sed 's/\$/\r/'; exit "\${PIPESTATUS[0]}" ;;
+    break:"-r .[]")       "$REAL_JQ" "\$@" | sed 's/\$/X/'; exit "\${PIPESTATUS[0]}" ;;
+esac
+exec "$REAL_JQ" "\$@"
+SHIM
+cat >"$WORK/crlf/psql" <<SHIM
+#!/usr/bin/env bash
+[[ -n "\${CRLF_PSQL:-}" ]] || exec "$REAL_PSQL" "\$@"
+err="$WORK/crlf/psql.err.\$\$"
+"$REAL_PSQL" "\$@" 2>"\$err" | sed 's/\$/\r/'; rc=\${PIPESTATUS[0]}
+sed 's/\$/\r/' "\$err" >&2
+exit "\$rc"
+SHIM
+chmod +x "$WORK/crlf/jq" "$WORK/crlf/psql"
+# comparable(FILE): the CSV rows without the time of collection, sorted
+comparable() { csvj "$1" | jq -c 'map(del(.collected_at)) | sort_by(.level, .database, .object_type, .object, .grantee, .privilege, .access_path)'; }
+run crlf_base --server "$SRV_A" --all-dbs -o "$OUT/crlf_base"
+CRLF_BASE=$(comparable "$(newest crlf_base csv)")
+CRLF_JQ=names PATH=$WORK/crlf:$PATH run crlf_names --server "$SRV_A" --all-dbs -o "$OUT/crlf_names"
+[[ $(rc crlf_names) == 5 ]] && ! grep -q 'internal check failed' "$OUT/crlf_names.err" && ok || bad "CR after every database name (names only): same exit code as without, no 'internal check failed'" "rc=$(rc crlf_names) $(grep -m1 'internal check' "$OUT/crlf_names.err")"
+[[ "$(comparable "$(newest crlf_names csv)")" == "$CRLF_BASE" ]] && ok || bad "CR after every database name: the rows are the same as without"
+CRLF_JQ=all CRLF_PSQL=1 PG_PERMS_STRIP_CR=1 PATH=$WORK/crlf:$PATH run crlf_all --server "$SRV_A" --all-dbs -o "$OUT/crlf_all"
+[[ $(rc crlf_all) == 5 ]] && ok || bad "CR+LF from every jq and psql output: same exit code as without" "rc=$(rc crlf_all) $(head -c 300 "$OUT/crlf_all.err")"
+[[ "$(comparable "$(newest crlf_all csv)")" == "$CRLF_BASE" ]] && ok || bad "CR+LF from jq and psql: the CSV rows are the same as without"
+for f in "$(newest crlf_all csv)" "$(newest crlf_all html)" "$(newest crlf_all txt)" "$OUT/crlf_all.out" "$OUT/crlf_all.err"; do
+    ! grep -q $'\r' "$f" && ok || bad "CR+LF from jq and psql: no CR reaches ${f##*/}"
+done
+diff <(sed '/^Generated:/d' "$(newest crlf_base txt)") <(sed '/^Generated:/d' "$(newest crlf_all txt)") >/dev/null && ok || bad "CR+LF from jq and psql: the text report equals the one without"
+CRLF_JQ=all CRLF_PSQL=1 PATH=$WORK/crlf:$PATH run crlf_nostrip --server "$SRV_A" --all-dbs -o "$OUT/crlf_nostrip"
+[[ $(rc crlf_nostrip) == 5 ]] && ok || bad "CR+LF on a platform not recognised as Windows (no PG_PERMS_STRIP_CR): the script notices the CR from jq and strips it" "rc=$(rc crlf_nostrip) $(tail -n 2 "$OUT/crlf_nostrip.err" | head -c 400)"
+CRLF_JQ=break PATH=$WORK/crlf:$PATH run crlf_break --server "$SRV_A" --all-dbs -o "$OUT/crlf_break"
+[[ $(rc crlf_break) == 3 ]] && grep -q 'no check result for database(s) "billing"' "$OUT/crlf_break.err" && grep -q 'billingX' "$OUT/crlf_break.err" && ok || bad "a database without a check result is named in the error, with the names the run saw" "$(grep -m1 'internal check' "$OUT/crlf_break.err" | head -c 300)"
+sed 's/$/\r/' "$CONF" >"$T/crlf.conf"
+run crlf_conf --conf "$T/crlf.conf" --check-conf; [[ $(rc crlf_conf) == 0 ]] && ok || bad "a settings file saved with CR+LF line ends is read" "$(head -c 200 "$OUT/crlf_conf.err")"
+printf '%s\r\n%s\r\n' "$SRV_A" "$SRV_B" >"$T/crlf_servers.txt"
+run crlf_servers --servers-file "$T/crlf_servers.txt" --check-conf; [[ $(rc crlf_servers) == 0 ]] && grep -q "127.0.0.1:$PORT_B" "$OUT/crlf_servers.out" && ok || bad "a servers file saved with CR+LF line ends is read" "$(head -c 200 "$OUT/crlf_servers.err")"
+# the repository must hand out LF line ends on Windows too (git autocrlf would add CR to a script, and bash cannot run that)
+[[ -f "$ROOT/.gitattributes" ]] && grep -q 'eol=lf' "$ROOT/.gitattributes" && ok || bad ".gitattributes keeps the scripts and libraries at LF line ends"
+LF_FILES=("$ROOT/pg_perms_inventory.sh" "$ROOT/pg_perms_inventory.conf" "$ROOT"/lib/* "$ROOT"/tests/*.sh "$ROOT"/tests/*.sql)
+! grep -lI $'\r' "${LF_FILES[@]}" >/dev/null 2>&1 && ok || bad "no script, library, settings or SQL file contains a CR"
+
 echo "== one database, and a plain login"
 run one --server "$SRV_A" --db orders -o "$OUT/one"
 [[ $(rc one) == 0 ]] && ok || bad "--db orders exits 0" "rc=$(rc one) $(head -c 300 "$OUT/one.err")"
