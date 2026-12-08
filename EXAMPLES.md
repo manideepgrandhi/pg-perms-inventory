@@ -833,9 +833,11 @@ The arrow and the links are buttons, so they also work with the keyboard (Tab, E
 
 The page carries the rows as data and draws 500 rows at a time as you scroll, so large reports open fast. Measured through the script on a test server (one database, 20 schemas of 2,000 tables, 557 roles):
 
-| Rows | HTML file | Opens in Chrome | Before (file, opens) |
-|---|---|---|---|
-| TIMING_TABLE |
+| Rows | HTML run (whole script) | HTML file | Opens in Chrome | Before: run, file, opens |
+|---|---|---|---|---|
+| 31,287 | 15 s | 2.5 MB | 0.3 s | 84 s, 17.9 MB, 19 s |
+| 61,457 | 31 s | 4.5 MB | 0.4 s | 408 s, 34.6 MB, 66 s |
+| 302,819 | 149 s (16 s of it for the HTML) | 20.3 MB | 0.8 s | more than 17 minutes (stopped), the browser ran out of memory |
 
 After 20,000 drawn rows, scrolling stops adding rows by itself: the line under the table says how many are drawn, with a *Show 500 more* button; the filters always search all the rows.
 
